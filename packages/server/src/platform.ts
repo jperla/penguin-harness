@@ -221,6 +221,7 @@ import {
   SessionOrigins,
 } from "@prismshadow/penguin-library-session";
 import { Workbenches } from "@prismshadow/penguin-library-workbench";
+import { migrateToRsiWorkbench } from "@prismshadow/penguin-library-workbench/rsi-workbench-migration";
 import { WorkbenchService } from "@prismshadow/penguin-library-workbench/service";
 import { AgentStateHistoryModule } from "@prismshadow/penguin-library-workbench/engines";
 import {
@@ -290,6 +291,15 @@ export class Startup {
   @Use() private readonly dataMigrations!: ProjectDataMigrations;
 
   async setup() {
+    // The Projects from before the Self-Evolution Workbench came from its own package: their
+    // in-repo workbench copies and their Benchmarks move to it, once per Project. After the
+    // database is up and before any workbench loads and seeds an empty data folder.
+    await migrateToRsiWorkbench({
+      ledger: this.dataMigrations,
+      root: this.paths.root,
+      now: () => new Date().toISOString(),
+      log: (line) => console.log(line),
+    });
     // Every Project's config through the server's read path once, before anything opens one:
     // its one-time migrations (core's, and the server's own that need the catalog) write back
     // there, and a Session the schedulers resume reads its file with core's loader, which runs
