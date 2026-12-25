@@ -5,10 +5,11 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { usePushedPluginLibrary } from "@prismshadow/penguin-core";
-import { pluginsPrefix } from "@prismshadow/penguin-library-plugin/install";
+import { pluginsPrefix, prefixDependencies } from "@prismshadow/penguin-library-plugin/install";
 import {
+  BUILTIN_ARCHIVE_PREFIX,
   PLUGINS_LOCK_VERSION,
-  isStagedBuiltinPackage,
+  isBuiltinStagedInPrefix,
   pluginsLockPath,
   readPluginsLock,
 } from "@prismshadow/penguin-library-plugin/plugins-lock";
@@ -40,15 +41,18 @@ describe("<root>/plugins.lock", () => {
     t = undefined;
   });
 
-  it("stages required and builtin plugins into <root>/plugins/node_modules/ and records them in plugins.lock", async () => {
+  it("installs active required and builtin plugins into <root>/plugins/ and records them in plugins.lock", async () => {
     t = await createTestApp({ durableDatabase: true });
     const admin = apiClient(t.app, (await loginAdmin(t.app)).cookie);
     const { machineId } = (await (
       await admin.get("/api/projects/default_project/plugins/installed")
     ).json()) as InstalledPluginsResponse;
 
-    const settingDir = path.join(pluginsPrefix(t.root), "node_modules", ...SETTING_PKG.split("/"));
-    expect(isStagedBuiltinPackage(settingDir)).toBe(true);
+    const prefix = pluginsPrefix(t.root);
+    expect(await isBuiltinStagedInPrefix(prefix, SETTING_PKG)).toBe(true);
+    expect((await prefixDependencies(prefix))[SETTING_PKG]).toMatch(
+      new RegExp(`^${BUILTIN_ARCHIVE_PREFIX}`),
+    );
     expect(await readPluginsLock(t.root)).toEqual({
       version: PLUGINS_LOCK_VERSION,
       plugins: [
@@ -63,8 +67,7 @@ describe("<root>/plugins.lock", () => {
     await shipHybrids(t, LOCKED_PRE);
     expect(await t.reload()).toBe(true);
 
-    const preDir = path.join(pluginsPrefix(t.root), "node_modules", ...LOCKED_PRE.name.split("/"));
-    expect(isStagedBuiltinPackage(preDir)).toBe(true);
+    expect(await isBuiltinStagedInPrefix(prefix, LOCKED_PRE.name)).toBe(true);
     expect(await readPluginsLock(t.root)).toEqual({
       version: PLUGINS_LOCK_VERSION,
       plugins: [
