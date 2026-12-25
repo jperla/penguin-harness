@@ -22,6 +22,18 @@ import {
   type Slot,
 } from "@prismshadow/penguin-core/kernel";
 
+import {
+  AddColumn,
+  CreateIndex,
+  CreateTable,
+  DropIndex,
+  ExpandStep,
+  applySchemas,
+  isSchemaStatement,
+  type DbSchema,
+  type SchemaStatement,
+} from "./schema-sql.js";
+
 export {
   openBareDatabase,
   openDatabase,
@@ -31,6 +43,16 @@ export {
 export { ensureColumn } from "./migrations/migration.js";
 export type { Migration } from "./migrations/migration.js";
 export { withSavepoint } from "./savepoint.js";
+export {
+  AddColumn,
+  CreateIndex,
+  CreateTable,
+  DropIndex,
+  ExpandStep,
+  applySchemas,
+  isSchemaStatement,
+};
+export type { DbSchema, SchemaStatement };
 
 /** The SQLite handle (single-writer, one per process). Statements are host objects. */
 @Interface()
@@ -40,8 +62,8 @@ export abstract class Db {
 }
 
 export interface DbSlots {
-  /** Idempotent table and index creation SQL, independent of contribution order. */
-  schemas: Slot<{}, string>;
+  /** Typed expand-only schema statements applied before `Db` is published. */
+  schemas: Slot<{}, Opaque<"DbSchema", DbSchema>>;
 }
 
 /** Contribute schemas to the host connection before publishing its query capability. */
@@ -51,10 +73,14 @@ export class DbModule {
   constructor(private readonly raw: DatabaseSync) {}
 
   setup(ctx: ClassCtx) {
+    const schemas: DbSchema[] = [];
     for (const { id, code } of ctx.contributions.schemas ?? []) {
-      if (typeof code !== "string") throw new TypeError(`Expected SQL for schema '${id}'`);
-      this.raw.exec(code);
+      if (!Array.isArray(code) || !code.every(isSchemaStatement)) {
+        throw new TypeError(`Expected DbSchema (SchemaStatement[]) for schema '${id}'`);
+      }
+      schemas.push(code);
     }
+    applySchemas(this.raw, schemas);
     this.db = {
       prepare: this.raw.prepare.bind(this.raw),
       exec: this.raw.exec.bind(this.raw),
