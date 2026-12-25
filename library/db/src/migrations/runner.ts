@@ -6,6 +6,7 @@
  * migration list is passed in, so this file knows nothing about any particular migration.
  */
 import type { DatabaseSync } from "node:sqlite";
+import { withSavepoint } from "../savepoint.js";
 import type { Migration } from "./migration.js";
 
 /**
@@ -104,13 +105,12 @@ export function migrate(
       deferred.push(m.name);
       continue;
     }
-    db.exec("BEGIN");
     try {
-      m.up(db);
-      record.run(m.name, new Date().toISOString());
-      db.exec("COMMIT");
+      withSavepoint(db, () => {
+        m.up(db);
+        record.run(m.name, new Date().toISOString());
+      });
     } catch (err) {
-      db.exec("ROLLBACK");
       throw new Error(`migration ${m.name} failed: ${String(err)}`, { cause: err });
     }
     applied.push(m.name);
@@ -151,13 +151,12 @@ export function rollbackTo(
   const forget = db.prepare("DELETE FROM schema_migrations WHERE name = ?");
   const reverted: string[] = [];
   for (const name of toRevert) {
-    db.exec("BEGIN");
     try {
-      byName.get(name)!.down!(db);
-      forget.run(name);
-      db.exec("COMMIT");
+      withSavepoint(db, () => {
+        byName.get(name)!.down!(db);
+        forget.run(name);
+      });
     } catch (err) {
-      db.exec("ROLLBACK");
       throw new Error(`rollback of migration ${name} failed: ${String(err)}`, { cause: err });
     }
     reverted.push(name);

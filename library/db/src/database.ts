@@ -10,9 +10,54 @@ import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { migrate } from "./migrations/index.js";
 import { ensureColumn } from "./migrations/migration.js";
+import { withSavepoint } from "./savepoint.js";
+import { AddColumn, DropIndex, applySchemas, type DbSchema } from "./schema-sql.js";
 import { SCHEMA_SQL } from "./schema.js";
 
 export { ensureColumn };
+
+const LEGACY_UPGRADE_SCHEMA: DbSchema = [
+  // Columns added to the schema after a web.db was formed: CREATE TABLE IF NOT EXISTS never
+  // touches an existing table, so they are ALTERed in here. Keep the list in sync with
+  // schema.ts; drop entries only in a release allowed to break existing web.db files.
+  new AddColumn("ALTER TABLE sessions ADD COLUMN client TEXT;"),
+  new AddColumn("ALTER TABLE sessions ADD COLUMN has_trace INTEGER NOT NULL DEFAULT 0;"),
+  new AddColumn("ALTER TABLE sessions ADD COLUMN fork_count INTEGER NOT NULL DEFAULT 0;"),
+  new AddColumn("ALTER TABLE sessions ADD COLUMN thinking_level TEXT;"),
+  new AddColumn("ALTER TABLE sessions ADD COLUMN sandbox TEXT;"),
+  // A v0.2.0 web.db has auth_sessions without `via`; CREATE TABLE IF NOT EXISTS never adds a
+  // column, so every INSERT would fail "no column named via" until this runs.
+  new AddColumn("ALTER TABLE auth_sessions ADD COLUMN via TEXT;"),
+  new AddColumn("ALTER TABLE trace_files ADD COLUMN page_stats TEXT;"),
+  new AddColumn(
+    "ALTER TABLE messaging_bindings ADD COLUMN line_per_message INTEGER NOT NULL DEFAULT 0;",
+  ),
+  new AddColumn(
+    "ALTER TABLE messaging_bindings ADD COLUMN final_reply_only INTEGER NOT NULL DEFAULT 0;",
+  ),
+  // DEFAULT 1, unlike every other added flag here: this one's default is the CORRECTED
+  // behaviour, not the previous one. Sending the model's Markdown as characters was the
+  // defect, so an existing binding starts rendering it — a visible change to every relayed
+  // message, recorded in the release's backward-compatibility entry.
+  new AddColumn(
+    "ALTER TABLE messaging_bindings ADD COLUMN render_markdown INTEGER NOT NULL DEFAULT 1;",
+  ),
+  new AddColumn("ALTER TABLE messaging_bindings ADD COLUMN last_inbound_message_id TEXT;"),
+  // Superseded by idx_usage_session_ts (session_id, ts), which SCHEMA_SQL just created on
+  // this database: the old index is a strict prefix of it, so every query it served is
+  // served identically. Dropping is safe — an index is derived, never data.
+  new DropIndex("DROP INDEX IF EXISTS idx_usage_session;"),
+  // The uniqueness index of the old binding model, where a bot account belonged to one
+  // Session forever and a second Session could not even SAVE its credentials. Enabling a
+  // connection is the binding now, so exclusivity is checked per enable (the state route's
+  // 409 account_enabled_elsewhere) and the same account may sit saved on many Sessions —
+  // which this index would reject. SCHEMA_SQL has just created idx_messaging_by_account
+  // over the same columns, so the by-account lookup stays indexed. Dropping is safe: an
+  // index is derived, never data. It is however ONE-WAY — an older build recreates the
+  // unique index on open, which fails outright once duplicate (channel, account_id) rows
+  // exist, so a downgrade after two Sessions saved the same bot needs those rows removed.
+  new DropIndex("DROP INDEX IF EXISTS idx_messaging_account;"),
+];
 
 // Fetch the runtime module via process.getBuiltinModule (node >=22.3): avoids static
 // resolution of `node:sqlite` by bundlers/vite (some tools' builtin lists don't yet
@@ -64,43 +109,10 @@ export function openBareDatabase(dbPath: string): DatabaseSync {
 }
 
 /** Open (creating if necessary) the database: ensure the parent directory exists, set PRAGMAs, run table creation. */
-export function openDatabase(dbPath: string): DatabaseSync {
+export function openDatabase(dbPath: string, schemas: readonly DbSchema[] = []): DatabaseSync {
   const db = openBareDatabase(dbPath);
   db.exec(SCHEMA_SQL);
-  // Columns added to the schema after a web.db was formed: CREATE TABLE IF NOT EXISTS never
-  // touches an existing table, so they are ALTERed in here. Keep the list in sync with
-  // schema.ts; drop entries only in a release allowed to break existing web.db files.
-  ensureColumn(db, "sessions", "client", "TEXT");
-  ensureColumn(db, "sessions", "has_trace", "INTEGER NOT NULL DEFAULT 0");
-  ensureColumn(db, "sessions", "fork_count", "INTEGER NOT NULL DEFAULT 0");
-  ensureColumn(db, "sessions", "thinking_level", "TEXT");
-  ensureColumn(db, "sessions", "sandbox", "TEXT");
-  // A v0.2.0 web.db has auth_sessions without `via`; CREATE TABLE IF NOT EXISTS never adds a
-  // column, so every INSERT would fail "no column named via" until this runs.
-  ensureColumn(db, "auth_sessions", "via", "TEXT");
-  ensureColumn(db, "trace_files", "page_stats", "TEXT");
-  ensureColumn(db, "messaging_bindings", "line_per_message", "INTEGER NOT NULL DEFAULT 0");
-  ensureColumn(db, "messaging_bindings", "final_reply_only", "INTEGER NOT NULL DEFAULT 0");
-  // DEFAULT 1, unlike every other added flag here: this one's default is the CORRECTED
-  // behaviour, not the previous one. Sending the model's Markdown as characters was the
-  // defect, so an existing binding starts rendering it — a visible change to every relayed
-  // message, recorded in the release's backward-compatibility entry.
-  ensureColumn(db, "messaging_bindings", "render_markdown", "INTEGER NOT NULL DEFAULT 1");
-  ensureColumn(db, "messaging_bindings", "last_inbound_message_id", "TEXT");
-  // Superseded by idx_usage_session_ts (session_id, ts), which SCHEMA_SQL just created on
-  // this database: the old index is a strict prefix of it, so every query it served is
-  // served identically. Dropping is safe — an index is derived, never data.
-  db.exec("DROP INDEX IF EXISTS idx_usage_session");
-  // The uniqueness index of the old binding model, where a bot account belonged to one
-  // Session forever and a second Session could not even SAVE its credentials. Enabling a
-  // connection is the binding now, so exclusivity is checked per enable (the state route's
-  // 409 account_enabled_elsewhere) and the same account may sit saved on many Sessions —
-  // which this index would reject. SCHEMA_SQL has just created idx_messaging_by_account
-  // over the same columns, so the by-account lookup stays indexed. Dropping is safe: an
-  // index is derived, never data. It is however ONE-WAY — an older build recreates the
-  // unique index on open, which fails outright once duplicate (channel, account_id) rows
-  // exist, so a downgrade after two Sessions saved the same bot needs those rows removed.
-  db.exec("DROP INDEX IF EXISTS idx_messaging_account");
+  applySchemas(db, [LEGACY_UPGRADE_SCHEMA, ...schemas]);
   upgradeLastActiveAt(db);
   // The runtime's own open is the ONLY place a contract migration is applied: it owns the
   // process, so there is no boot to roll back out from under it.
@@ -119,8 +131,7 @@ export function openDatabase(dbPath: string): DatabaseSync {
  * closest persisted proxy for "last Trace activity" — else their own created_at.
  */
 function upgradeLastActiveAt(db: DatabaseSync): void {
-  db.exec("BEGIN");
-  try {
+  withSavepoint(db, () => {
     if (ensureColumn(db, "sessions", "last_active_at", "TEXT")) {
       db.exec(
         `UPDATE sessions SET last_active_at = COALESCE(
@@ -129,9 +140,5 @@ function upgradeLastActiveAt(db: DatabaseSync): void {
          )`,
       );
     }
-    db.exec("COMMIT");
-  } catch (err) {
-    db.exec("ROLLBACK");
-    throw err;
-  }
+  });
 }

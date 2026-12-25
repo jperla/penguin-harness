@@ -20,6 +20,7 @@
  */
 import type { DatabaseSync } from "node:sqlite";
 import { movedPath, type LayoutStore, type PathMove } from "@prismshadow/penguin-core";
+import { withSavepoint } from "@prismshadow/penguin-library-db";
 
 function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
   const rows = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
@@ -99,8 +100,7 @@ function movedWorkspace(moves: readonly PathMove[]) {
 /** Rewrites every path web.db stores under a move's `from`, in one transaction. */
 export function rewriteWebDbPaths(db: DatabaseSync, moves: readonly PathMove[]): void {
   if (moves.length === 0) return;
-  db.exec("BEGIN IMMEDIATE");
-  try {
+  withSavepoint(db, () => {
     rewriteColumn(db, "sessions", "workspace", moves);
     rewriteColumn(db, "agent_api", "workspace", moves);
     rewriteColumn(db, "trace_sessions", "workspace", moves);
@@ -113,11 +113,7 @@ export function rewriteWebDbPaths(db: DatabaseSync, moves: readonly PathMove[]):
       movedMasks(moves),
     );
     rewriteJsonColumn(db, "user_drafts", "value_json", "1 = 1", movedWorkspace(moves));
-    db.exec("COMMIT");
-  } catch (err) {
-    db.exec("ROLLBACK");
-    throw err;
-  }
+  });
 }
 
 /** web.db as the layout migration's store of stored paths. */

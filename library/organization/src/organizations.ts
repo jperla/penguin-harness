@@ -9,7 +9,7 @@
  * else — the changes themselves live in the ticket files and the all-hands channel.
  */
 import { Component, Use } from "@prismshadow/penguin-core/kernel";
-import type { Db } from "@prismshadow/penguin-library-db";
+import { withSavepoint, type Db } from "@prismshadow/penguin-library-db";
 import type { OrgCache, OrgCalendarOutcome, OrgTicketChange } from "./organization.js";
 
 export interface OrgSessionRow {
@@ -583,8 +583,7 @@ export class OrgCacheRepo implements OrgCache {
    * transaction, so a sweep never carries a notice a second sweep also carries.
    */
   takeDeskNotices(projectId: string, orgId: string, agentId: string): OrgDeskNoticeRow[] {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    return withSavepoint(this.db, () => {
       const rows = this.db
         .prepare(
           `SELECT * FROM org_desk_notices
@@ -596,7 +595,6 @@ export class OrgCacheRepo implements OrgCache {
           "DELETE FROM org_desk_notices WHERE project_id = ? AND org_id = ? AND agent_id = ?",
         )
         .run(projectId, orgId, agentId);
-      this.db.exec("COMMIT");
       return rows.map((r) => ({
         seq: Number(r.seq),
         projectId: r.project_id as string,
@@ -606,10 +604,7 @@ export class OrgCacheRepo implements OrgCache {
         change: r.change as OrgTicketChange,
         at: r.at as string,
       }));
-    } catch (err) {
-      this.db.exec("ROLLBACK");
-      throw err;
-    }
+    });
   }
 
   /** An employee that left takes its undelivered notices with it: no sweep will ever carry them. */
