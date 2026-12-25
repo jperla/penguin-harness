@@ -10,16 +10,20 @@ import type { Migration } from "./migrations/migration.js";
 import { migrate } from "./migrations/runner.js";
 import { withSavepoint } from "./savepoint.js";
 
-/** Idempotent `CREATE TABLE IF NOT EXISTS ...` DDL statement. */
-export class CreateTable {
-  readonly kind = "create-table" as const;
+/** Base class for all typed SQL DDL markers (no runtime regex parsing). */
+export abstract class SqlStatement {
+  abstract readonly kind: string;
   constructor(readonly sql: string) {}
 }
 
+/** Idempotent `CREATE TABLE IF NOT EXISTS ...` DDL statement. */
+export class CreateTable extends SqlStatement {
+  readonly kind = "create-table" as const;
+}
+
 /** Idempotent `CREATE INDEX IF NOT EXISTS ...` DDL statement. */
-export class CreateIndex {
+export class CreateIndex extends SqlStatement {
   readonly kind = "create-index" as const;
-  constructor(readonly sql: string) {}
 }
 
 /**
@@ -27,15 +31,13 @@ export class CreateIndex {
  * reports `duplicate column name:` (one column per `AddColumn`).
  * New columns must be nullable or carry a `DEFAULT` so hot-swap rollbacks keep writing.
  */
-export class AddColumn {
+export class AddColumn extends SqlStatement {
   readonly kind = "add-column" as const;
-  constructor(readonly sql: string) {}
 }
 
 /** Idempotent `DROP INDEX IF EXISTS ...` for superseded derived indexes (never data). */
-export class DropIndex {
+export class DropIndex extends SqlStatement {
   readonly kind = "drop-index" as const;
-  constructor(readonly sql: string) {}
 }
 
 /**

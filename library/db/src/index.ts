@@ -28,6 +28,7 @@ import {
   CreateTable,
   DropIndex,
   ExpandStep,
+  SqlStatement,
   applySchemas,
   isSchemaStatement,
   type DbSchema,
@@ -49,6 +50,7 @@ export {
   CreateTable,
   DropIndex,
   ExpandStep,
+  SqlStatement,
   applySchemas,
   isSchemaStatement,
 };

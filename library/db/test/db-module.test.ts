@@ -25,6 +25,7 @@ import {
   DbModule,
   DropIndex,
   ExpandStep,
+  SqlStatement,
   applySchemas,
   openBareDatabase,
   type DbSchema,
@@ -76,6 +77,7 @@ describe("applySchemas", () => {
       new CreateTable("CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, tag TEXT);"),
     ];
 
+    expect(schema.every((s) => s instanceof SqlStatement)).toBe(true);
     applySchemas(db, [schema]);
     expect(indexNames(db)).toEqual(["idx_items_tag"]);
     db.prepare("INSERT INTO items (id) VALUES (?)").run("a");
