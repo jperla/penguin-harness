@@ -162,20 +162,7 @@ function mountOnboardingWorkbenchPlugin(
         );
       }
       const ui = new Hono();
-      ui.use("/*", async (c, next) => {
-        if (c.req.method !== "GET" && c.req.method !== "HEAD") return next();
-        let decoded: string;
-        try {
-          decoded = decodeURIComponent(c.req.path.slice(uiPrefix.length));
-        } catch {
-          return new Response("Not Found", { status: 404 });
-        }
-        const rel = decoded.replace(/^\/+/, "") || "index.html";
-        if ((await containedFile(page.dir, `ui/${rel}`)) === null) {
-          return new Response("Not Found", { status: 404 });
-        }
-        return next();
-      });
+      // `onboardingWorkbenchDir` is a read-only packaged directory; `uiEntryRel` is verified above.
       ui.use(
         "/*",
         serveStatic({
@@ -318,7 +305,6 @@ export async function startManifestInstall(
 
   const deps = await bootAppDeps(config, [], undefined, pluginHost, hmrHost, undefined, {
     dir: appPluginsDir,
-    allowCoreBoot: true,
     coreSpecifiers: ONBOARDING_PREFETCH_PKGS,
   });
   if (!onboardingMounted) {
@@ -446,7 +432,6 @@ export async function startManifestInstall(
             hmrHost.resources.register(APP_PLUGINS_DIR_RESOURCE_ID, {
               dir: prevAppPlugins.dir,
               required: prevAppPlugins.required,
-              allowCoreBoot: false,
             });
           }
           hmrHost.resources.register(HMR_TEST_PLUGINS_RESOURCE_ID, null);

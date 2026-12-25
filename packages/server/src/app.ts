@@ -252,8 +252,7 @@ export async function bootAppDeps(
   testPlugins?: PluginHost,
   host?: ServerHmrHost,
   control?: Hmr<PlatformApi>,
-  appPluginsDir?:
-    string | { dir: string; allowCoreBoot?: boolean; coreSpecifiers?: readonly string[] },
+  appPluginsDir?: string | { dir: string; coreSpecifiers?: readonly string[] },
 ): Promise<ServerBoot> {
   const db = openDatabase(config.dbPath);
   const ownedHmr = host === undefined;
@@ -404,9 +403,6 @@ export async function bootAppDeps(
           ? appPluginsDir
           : (appPluginsDir?.dir ?? hostAppPluginsDir),
       required: readAppPluginNames(hostAppPluginsDir),
-      ...(typeof appPluginsDir === "object" && appPluginsDir.allowCoreBoot !== undefined
-        ? { allowCoreBoot: appPluginsDir.allowCoreBoot }
-        : {}),
       ...(typeof appPluginsDir === "object" && appPluginsDir.coreSpecifiers !== undefined
         ? { coreSpecifiers: appPluginsDir.coreSpecifiers }
         : {}),

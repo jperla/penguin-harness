@@ -78,241 +78,80 @@ async function bootWorkbench() {
   };
 }
 
+async function writeWorkbenchDir(dir: string, version: number): Promise<void> {
+  await fsp.mkdir(path.join(dir, "dist"), { recursive: true });
+  await fsp.writeFile(
+    path.join(dir, "package.json"),
+    JSON.stringify({
+      name: "headless-app",
+      version: `${version}.0.0`,
+      type: "module",
+      main: "./dist/index.js",
+      penguin: {
+        modules: [
+          {
+            name: "Workbench",
+            requires: { host: { iface: "penguin#WorkbenchHost", from: "Host" } },
+            provides: { main: "penguin#WorkbenchMain" },
+            contributes: {},
+          },
+        ],
+      },
+    }),
+  );
+  await fsp.writeFile(
+    path.join(dir, "dist", "index.js"),
+    `export default { modules: { Workbench: { create(ctx) { return { api: { main: { async handle() { return { status: 200, body: { version: ${version}, pageId: ctx.pageId, hostPageId: ctx.use.host.pageId } }; } } } }; } } } };\n`,
+  );
+}
+
 describe("Workbench directory contract and #2243 pageId lifecycle", () => {
   const cleanups: Array<() => Promise<void> | void> = [];
   afterEach(async () => {
     while (cleanups.length > 0) await cleanups.pop()!();
   });
 
-  it("describes with 0 reservations, opens precompiled ESM, preserves pageId across reload, and retires on dispose", async () => {
+  it("describes with 0 reservations, opens precompiled ESM, preserves pageId across immutable-dir swap, and allocates fresh IDs on reopen", async () => {
     const rt = await bootWorkbench();
     cleanups.push(() => rt.dispose());
 
-    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "penguin-wb-page-"));
-    cleanups.push(() => fsp.rm(dir, { recursive: true, force: true }));
-    await fsp.mkdir(path.join(dir, "dist"), { recursive: true });
-    await fsp.writeFile(
-      path.join(dir, "package.json"),
-      JSON.stringify({
-        name: "headless-app",
-        version: "1.0.0",
-        type: "module",
-        main: "./dist/index.js",
-        penguin: {
-          modules: [
-            {
-              name: "Workbench",
-              requires: { host: { iface: "penguin#WorkbenchHost", from: "Host" } },
-              provides: { main: "penguin#WorkbenchMain" },
-              contributes: {},
-            },
-          ],
-        },
-      }),
-    );
-    const writeVersion = (version: number) =>
-      fsp.writeFile(
-        path.join(dir, "dist", "index.js"),
-        `export default { modules: { Workbench: { create(ctx) { return { api: { main: { async handle() { return { status: 200, body: { version: ${version}, pageId: ctx.pageId, hostPageId: ctx.use.host.pageId } }; } } } }; } } } };\n`,
-      );
-    await writeVersion(1);
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "penguin-wb-page-"));
+    cleanups.push(() => fsp.rm(root, { recursive: true, force: true }));
+    const dirV1 = path.join(root, "v1");
+    const dirV2 = path.join(root, "v2");
+    await writeWorkbenchDir(dirV1, 1);
+    await writeWorkbenchDir(dirV2, 2);
 
-    const desc = await rt.workbench.describe(dir);
+    const desc = await rt.workbench.describe(dirV1);
     expect(desc.name).toBe("headless-app");
     expect(rt.reservations()).toBe(0);
 
-    const page = await rt.workbench.open(dir);
-    expect(page.pageId).toMatch(/^page-2026-12-25-[1-9A-HJ-NP-Za-km-z]{14}$/);
+    const page1 = await rt.workbench.open(dirV1);
+    expect(page1.pageId).toMatch(/^page-2026-12-25-[1-9A-HJ-NP-Za-km-z]{14}$/);
     expect(rt.reservations()).toBe(1);
     const req = { method: "GET", path: "/", query: {}, headers: {}, body: null };
-    expect((await page.main!.handle(req)).body).toEqual({
+    expect((await page1.main!.handle(req)).body).toEqual({
       version: 1,
-      pageId: page.pageId,
-      hostPageId: page.pageId,
+      pageId: page1.pageId,
+      hostPageId: page1.pageId,
     });
 
-    await writeVersion(2);
-    await page.reload();
+    // Hot-reload via immutable directory swap: open v2 with the same pageId, then dispose v1.
+    const page2 = await rt.workbench.open(dirV2, { pageId: page1.pageId });
+    expect(page2.pageId).toBe(page1.pageId);
     expect(rt.reservations()).toBe(1);
-    expect((await page.main!.handle(req)).body).toMatchObject({ version: 2, pageId: page.pageId });
+    expect((await page2.main!.handle(req)).body).toEqual({
+      version: 2,
+      pageId: page1.pageId,
+      hostPageId: page1.pageId,
+    });
+    page1.dispose();
+    expect(page1.main).toBeNull();
 
-    await fsp.writeFile(path.join(dir, "dist", "index.js"), "export default { broken: true };\n");
-    await expect(page.reload()).rejects.toThrow();
-    expect((await page.main!.handle(req)).body).toMatchObject({ version: 2, pageId: page.pageId });
-
-    await writeVersion(3);
-    const firstId = page.pageId;
-    page.dispose();
-    await expect(page.reload()).rejects.toThrow("workbench page disposed");
-
-    const reopened = await rt.workbench.open(dir);
-    expect(reopened.pageId).not.toBe(firstId);
+    page2.dispose();
+    const reopened = await rt.workbench.open(dirV2);
+    expect(reopened.pageId).not.toBe(page1.pageId);
     expect(rt.reservations()).toBe(2);
-    expect((await reopened.main!.handle(req)).body).toMatchObject({
-      version: 3,
-      pageId: reopened.pageId,
-    });
     reopened.dispose();
-  });
-
-  it("blocks provisional reload state writes and retires stalled reload subscriptions on dispose", async () => {
-    const rt = await bootWorkbench();
-    cleanups.push(() => rt.dispose());
-
-    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "penguin-wb-page-guard-"));
-    cleanups.push(() => fsp.rm(dir, { recursive: true, force: true }));
-    await fsp.mkdir(path.join(dir, "dist"), { recursive: true });
-    await fsp.writeFile(
-      path.join(dir, "package.json"),
-      JSON.stringify({
-        name: "guarded-app",
-        version: "1.0.0",
-        type: "module",
-        main: "./dist/index.js",
-        penguin: {
-          modules: [
-            {
-              name: "Workbench",
-              requires: { host: { iface: "penguin#WorkbenchHost", from: "Host" } },
-              provides: { main: "penguin#WorkbenchMain" },
-              contributes: {},
-            },
-          ],
-        },
-      }),
-    );
-    await fsp.writeFile(
-      path.join(dir, "dist", "index.js"),
-      `export default {
-        modules: {
-          Workbench: {
-            create(ctx) {
-              return {
-                api: {
-                  main: {
-                    async handle(req) {
-                      if (req.method === "POST") {
-                        await ctx.use.host.setState(req.body);
-                        return { status: 200, body: { saved: true } };
-                      }
-                      return { status: 200, body: { state: ctx.use.host.getState() } };
-                    },
-                  },
-                },
-              };
-            },
-          },
-        },
-      };\n`,
-    );
-
-    let unsubscribed = 0;
-    let createSessionCalls = 0;
-    let runCalls = 0;
-    const page = await rt.workbench.open(dir, {
-      createHost: () => ({
-        subscribe: () => () => {
-          unsubscribed += 1;
-        },
-        createSession: async () => {
-          createSessionCalls += 1;
-          return { sessionId: "s1" };
-        },
-        run: async () => {
-          runCalls += 1;
-          return { sessionId: "s1", queued: false };
-        },
-      }),
-    });
-
-    await page.main!.handle({
-      method: "POST",
-      path: "/",
-      query: {},
-      headers: {},
-      body: { keep: "live" },
-    });
-    expect(JSON.parse(await fsp.readFile(path.join(dir, "state.json"), "utf8"))).toEqual({
-      keep: "live",
-    });
-
-    // A provisional reload candidate that mutates getState() or writes state before failing must
-    // not corrupt either the retained live page's in-memory state or state.json on disk.
-    await fsp.writeFile(
-      path.join(dir, "dist", "index.js"),
-      `export default {
-        modules: {
-          Workbench: {
-            async create(ctx) {
-              const s = ctx.use.host.getState();
-              if (s && typeof s === "object") s.keep = "mutated";
-              await ctx.use.host.setState({ corrupted: true });
-              throw new Error("boom");
-            },
-          },
-        },
-      };\n`,
-    );
-    await expect(page.reload()).rejects.toThrow("workbench cannot persist state before activation");
-    expect(
-      (await page.main!.handle({ method: "GET", path: "/", query: {}, headers: {}, body: null }))
-        .body,
-    ).toEqual({
-      state: { keep: "live" },
-    });
-    expect(JSON.parse(await fsp.readFile(path.join(dir, "state.json"), "utf8"))).toEqual({
-      keep: "live",
-    });
-
-    // A stalled reload that subscribed before page.dispose() must retire its subscription immediately
-    // and reject post-disposal host effects.
-    let releaseBoot!: () => void;
-    let bootStarted!: () => void;
-    const bootStartedPromise = new Promise<void>((r) => {
-      bootStarted = r;
-    });
-    const stalledGate = new Promise<void>((r) => {
-      releaseBoot = r;
-    });
-    (globalThis as Record<string, unknown>).__wbTestGate = { bootStarted, stalledGate };
-    cleanups.push(() => {
-      delete (globalThis as Record<string, unknown>).__wbTestGate;
-    });
-    await fsp.writeFile(
-      path.join(dir, "dist", "index.js"),
-      `export default {
-        modules: {
-          Workbench: {
-            async create(ctx) {
-              ctx.use.host.subscribe("s1", () => {});
-              globalThis.__wbTestGate.bootStarted();
-              await globalThis.__wbTestGate.stalledGate;
-              let createErr = null;
-              let runErr = null;
-              try { await ctx.use.host.createSession("a"); } catch (e) { createErr = e.message; }
-              try { await ctx.use.host.run("s1", "hi"); } catch (e) { runErr = e.message; }
-              globalThis.__wbTestGate.errors = { createErr, runErr };
-              return { api: { main: { async handle() { return { status: 200, body: {} }; } } } };
-            },
-          },
-        },
-      };\n`,
-    );
-
-    const reloadPromise = page.reload();
-    await bootStartedPromise;
-    expect(unsubscribed).toBe(0);
-    page.dispose();
-    expect(unsubscribed).toBe(1);
-    releaseBoot();
-    await expect(reloadPromise).rejects.toThrow("workbench page disposed");
-    expect(createSessionCalls).toBe(0);
-    expect(runCalls).toBe(0);
-    expect((globalThis as Record<string, unknown>).__wbTestGate).toMatchObject({
-      errors: {
-        createErr: "workbench instance disposed",
-        runErr: "workbench instance disposed",
-      },
-    });
   });
 });

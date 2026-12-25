@@ -143,8 +143,6 @@ export const APP_PLUGINS_DIR = "app-plugins";
 export interface AppPluginsRoot {
   readonly dir: string;
   readonly required: readonly string[];
-  /** When true, allow booting `CorePlatformModule` if only a subset of required libraries is installed yet. */
-  readonly allowCoreBoot?: boolean;
   /** When set, force `CorePlatformModule` bootstrap mode and load only these verified specifiers. */
   readonly coreSpecifiers?: readonly string[];
 }
@@ -598,9 +596,7 @@ async function createInner(
   if (caps !== null) {
     const pinned = ctx.resources.claim<AppPluginsRoot | string>(APP_PLUGINS_DIR_RESOURCE_ID);
     const installedDir = typeof pinned === "string" ? pinned : pinned?.dir;
-    const allowCoreBoot =
-      (typeof pinned !== "string" && pinned?.allowCoreBoot === true) ||
-      process.env.PENGUIN_ALLOW_CORE_BOOT === "1";
+    const allowCoreBoot = process.env.PENGUIN_ALLOW_CORE_BOOT === "1";
     const requiredAppPlugins =
       typeof __PENGUIN_REQUIRED_APP_PLUGINS__ !== "undefined"
         ? __PENGUIN_REQUIRED_APP_PLUGINS__
