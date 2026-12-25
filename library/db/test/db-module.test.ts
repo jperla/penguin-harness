@@ -121,11 +121,19 @@ describe("applySchemas", () => {
     expect(sqliteNames(dupDb, "table")).toEqual([]);
 
     const asyncDb = openMem();
+    let asyncRan = false;
     expect(() =>
       applySchemas(asyncDb, [
-        [new ExpandStep("async/step", (async () => {}) as unknown as () => void)],
+        [
+          new CreateTable("CREATE TABLE IF NOT EXISTS async_untouched (id TEXT PRIMARY KEY);"),
+          new ExpandStep("async/step", (async () => {
+            asyncRan = true;
+          }) as unknown as () => void),
+        ],
       ]),
     ).toThrow(/must be synchronous/);
+    expect(asyncRan).toBe(false);
+    expect(sqliteNames(asyncDb, "table")).toEqual([]);
     expect(appliedMigrations(asyncDb)).toEqual([]);
   });
 });
@@ -230,7 +238,7 @@ describe("DbModule kernel boot", () => {
     expect(sqliteNames(db, "table")).toEqual([]);
   });
 
-  it("runs afterBuiltinSchemas before plugin schemas and attributes malformed plugin schemas to their owner", async () => {
+  it("runs afterBuiltinSchemas before plugin schemas and attributes malformed/sparse plugin schemas to their root owner", async () => {
     const db = openMem();
     const tree = await bootTree(
       db,
@@ -243,7 +251,8 @@ describe("DbModule kernel boot", () => {
         ]),
       ],
       {
-        pluginSchemaOwners: new Map([["plugin.schema", "PluginSchema"]]),
+        pluginModules: new Set(["PluginSchema"]),
+        pluginErrorOwners: new Map([["PluginSchema", "PluginSchema"]]),
         afterBuiltinSchemas: (conn) => conn.exec("ALTER TABLE events ADD COLUMN tag TEXT;"),
       },
     );
@@ -254,17 +263,18 @@ describe("DbModule kernel boot", () => {
     }
 
     const badDb = openMem();
+    const sparse = new Array(2);
+    sparse[1] = new CreateTable("CREATE TABLE IF NOT EXISTS never_created (id TEXT PRIMARY KEY);");
     await expect(
-      bootTree(
-        badDb,
-        [schemaContributor("LegacyPlugin", "legacy.schema", "CREATE TABLE old_plugin (id TEXT);")],
-        { pluginSchemaOwners: new Map([["legacy.schema", "LegacyPlugin"]]) },
-      ),
+      bootTree(badDb, [schemaContributor("LegacyChild", "legacy.schema", sparse)], {
+        pluginModules: new Set(["LegacyChild"]),
+        pluginErrorOwners: new Map([["LegacyChild", "LegacyPlugin"]]),
+      }),
     ).rejects.toSatisfy(
       (err: unknown) =>
         err instanceof ModuleBootError &&
         err.problems.length === 1 &&
-        err.problems[0]?.path === "/LegacyPlugin" &&
+        err.problems[0]?.path === "/LegacyPlugin/LegacyChild" &&
         err.problems[0]?.kind === "mismatch",
     );
     expect(sqliteNames(badDb, "table")).toEqual([]);

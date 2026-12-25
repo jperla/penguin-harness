@@ -3,7 +3,7 @@
  * platform boots them as children of its tree at EVERY App creation, and what a module
  * contributes lands on the same slots the built-in modules use.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ModuleDef } from "@prismshadow/penguin-core/kernel";
 import { parseManifest, boot, initialDoc } from "@prismshadow/penguin-core/kernel";
 import { HotResources } from "@prismshadow/penguin-hmr";
@@ -12,9 +12,11 @@ import {
   PLUGINS_RESOURCE_ID,
   pluginHostFrom,
 } from "@prismshadow/penguin-library-plugin/host";
+import { SESSION_SCHEMA } from "@prismshadow/penguin-library-session";
 import { PENGUIN_FAMILY, HMR_INTERFACES_RESOURCE_ID } from "../src/hmr/capabilities.js";
 import { packagedPlatform } from "../src/hmr/platform.js";
 import type { SandboxProvider } from "@prismshadow/penguin-core/plugin";
+import { createTestApp } from "./helpers.js";
 
 const provider = (name: string): SandboxProvider => ({
   dimensions: ["fs-write"],
@@ -143,5 +145,69 @@ describe("plugin modules on the real platform", () => {
     const inst = await bootWith([stray]);
     expect(inst.api.info()).toMatchObject({ impl: "packaged" });
     inst.dispose();
+  });
+
+  it("leaves out a plugin whose nested child binds a legacy raw-SQL string, and keeps replaced built-in schemas in the built-in phase", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const child: ModuleDef = {
+      manifest: parseManifest({
+        name: "LegacyNestedChild",
+        requires: {},
+        provides: {},
+        contributes: { "DbModule.schemas": [{ id: "legacy.nested.schema" }] },
+        children: [],
+      }),
+      create: () => ({
+        api: {},
+        bind: { "legacy.nested.schema": "CREATE TABLE legacy_raw (id TEXT);" },
+      }),
+    };
+    const parent: ModuleDef = {
+      manifest: parseManifest({
+        name: "LegacyNestedPlugin",
+        requires: {},
+        provides: {},
+        contributes: {},
+        children: ["LegacyNestedChild"],
+      }),
+      children: [child],
+      create: () => ({ api: {} }),
+    };
+    const sessionReplacement: ModuleDef = {
+      manifest: parseManifest({
+        name: "SessionSchema",
+        requires: {},
+        provides: { SessionSchema: "penguin#SessionSchema" },
+        contributes: { "DbModule.schemas": [{ id: "session.schema" }] },
+        children: [],
+      }),
+      create: () => ({ api: { SessionSchema: {} }, bind: { "session.schema": SESSION_SCHEMA } }),
+    };
+    const testPlugins = new PluginHost();
+    testPlugins.use({ specifier: "@acme/legacy-nested", modules: [parent], replaces: [] });
+    testPlugins.use({
+      specifier: "@acme/session-schema-override",
+      modules: [],
+      replaces: [sessionReplacement],
+    });
+    const t = await createTestApp({ plugins: testPlugins });
+    try {
+      expect(errorSpy.mock.calls.some((c) => /@acme\/legacy-nested/.test(String(c[0])))).toBe(true);
+      expect(
+        t.deps.db
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sessions'")
+          .get(),
+      ).toEqual({ name: "sessions" });
+      expect(
+        t.deps.db
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'legacy_raw'")
+          .get(),
+      ).toBeUndefined();
+    } finally {
+      await t.cleanup();
+      errorSpy.mockRestore();
+      logSpy.mockRestore();
+    }
   });
 });

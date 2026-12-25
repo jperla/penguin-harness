@@ -700,33 +700,48 @@ async function createInner(
         console.log(`[platform] left for the runtime's next restart: ${deferred.join(", ")}`);
       }
     };
-    const collectSchemaOwners = (defs: Iterable<ModuleDef>, into: Map<string, string>): void => {
+    const collectModuleNames = (defs: Iterable<ModuleDef>, into: Set<string>): void => {
       for (const def of defs) {
-        for (const entry of def.manifest.contributes["DbModule.schemas"] ?? []) {
-          into.set(entry.id, def.manifest.name);
-        }
-        if (def.children !== undefined) collectSchemaOwners(def.children, into);
+        into.add(def.manifest.name);
+        if (def.children !== undefined) collectModuleNames(def.children, into);
+      }
+    };
+    const collectModuleOwners = (
+      defs: Iterable<ModuleDef>,
+      into: Map<string, string>,
+      rootName?: string,
+    ): void => {
+      for (const def of defs) {
+        const owner = rootName ?? def.manifest.name;
+        into.set(def.manifest.name, owner);
+        if (def.children !== undefined) collectModuleOwners(def.children, into, owner);
       }
     };
     ({ tree, unsatisfied } = await bootKept((kept) => {
-      const pluginModules = [
+      const pluginModuleDefs = [
         ...applyModuleReplacements(appHost.modules(), kept.replacements),
         ...kept.modules,
       ];
-      const pluginSchemaOwners = new Map<string, string>();
-      collectSchemaOwners(pluginModules, pluginSchemaOwners);
-      collectSchemaOwners(kept.replacements.values(), pluginSchemaOwners);
+      // Added plugin modules (including nested children) run after built-in schemas + legacy
+      // migrations; replacements filling built-in slots stay in the built-in phase.
+      const pluginModules = new Set<string>();
+      collectModuleNames(pluginModuleDefs, pluginModules);
+      // Error attribution maps every optional plugin module/replacement (and its children) to
+      // its top-level module name so `pluginsBehind` can leave out the whole plugin on mismatch.
+      const pluginErrorOwners = new Map<string, string>();
+      collectModuleOwners(kept.modules, pluginErrorOwners);
+      collectModuleOwners(kept.replacements.values(), pluginErrorOwners);
       return bootModules(
         platformDef(
           caps,
           adoptable,
-          pluginModules,
+          pluginModuleDefs,
           kept.replacements,
           reassemble,
           // The predecessor's state boots in place of a fresh AgentState node: this App's
           // SessionManager is built over it, running Tasks and all.
           takenOver ? new Map([[AgentStateStore, handed.state]]) : new Map(),
-          { skip: preSchemas, pluginSchemaOwners, afterBuiltinSchemas },
+          { skip: preSchemas, pluginModules, pluginErrorOwners, afterBuiltinSchemas },
         ),
         {
           ifaces: plugins.ifaces(appHost.ifaces(ifaceTable as unknown as IfaceTable)),

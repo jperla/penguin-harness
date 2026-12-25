@@ -100,6 +100,9 @@ export function applySchemas(db: DatabaseSync, schemas: readonly DbSchema[]): vo
         if (seenSteps.has(step.name)) {
           throw new Error(`duplicate ExpandStep '${step.name}'`);
         }
+        if (step.up.constructor?.name === "AsyncFunction") {
+          throw new TypeError(`ExpandStep '${step.name}' must be synchronous`);
+        }
         seenSteps.add(step.name);
         steps.push({
           name: step.name,
@@ -112,6 +115,8 @@ export function applySchemas(db: DatabaseSync, schemas: readonly DbSchema[]): vo
               "then" in result &&
               typeof (result as PromiseLike<unknown>).then === "function"
             ) {
+              // Suppress unhandled rejection if the returned promise later rejects.
+              void Promise.resolve(result).catch(() => {});
               throw new TypeError(`ExpandStep '${step.name}' must be synchronous`);
             }
           },
