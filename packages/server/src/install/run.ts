@@ -30,13 +30,15 @@ import {
 } from "@prismshadow/penguin-library-workbench/routes";
 import { bootAppDeps, createApp } from "../app.js";
 import { resolveServerConfig } from "../config.js";
-import { HMR_TEST_PLUGINS_RESOURCE_ID } from "../hmr/capabilities.js";
+import { HMR_TEST_PLUGINS_RESOURCE_ID, type ReassemblyChange } from "../hmr/capabilities.js";
 import { liveNode } from "../hmr/live-node.js";
 import {
   APP_PLUGINS_DIR,
+  APP_PLUGINS_DIR_RESOURCE_ID,
   packagedPlatform,
   PlatformIface,
   platformImpl,
+  type AppPluginsRoot,
   type PlatformApi,
 } from "../hmr/platform.js";
 import { attachUpgradeSeam, platformUpgradeDeps } from "../hmr/upgrade-seam.js";
@@ -155,7 +157,9 @@ function mountOnboardingWorkbenchPlugin(
         (await containedFile(page.dir, uiEntryRel)) === null
       ) {
         page.dispose();
-        throw new Error(`Onboarding workbench at ${page.dir} declares no contained ui/* iframe entry`);
+        throw new Error(
+          `Onboarding workbench at ${page.dir} declares no contained ui/* iframe entry`,
+        );
       }
       const ui = new Hono();
       ui.use("/*", async (c, next) => {
@@ -185,15 +189,17 @@ function mountOnboardingWorkbenchPlugin(
       );
       const api = workbenchApiRouter(page, apiPrefix);
       const entry = new Hono();
-      entry.get("/", () =>
-        new Response(null, {
-          status: 302,
-          headers: {
-            location: `${ONBOARDING_WORKBENCH_PREFIX}/${uiEntryRel}`,
-            "cache-control": "no-store",
-            "x-penguin-page-id": page.pageId,
-          },
-        }),
+      entry.get(
+        "/",
+        () =>
+          new Response(null, {
+            status: 302,
+            headers: {
+              location: `${ONBOARDING_WORKBENCH_PREFIX}/${uiEntryRel}`,
+              "cache-control": "no-store",
+              "x-penguin-page-id": page.pageId,
+            },
+          }),
       );
       onMounted();
       return {
@@ -285,8 +291,10 @@ export async function startManifestInstall(
     ),
   );
 
-  // 2. Boot REAL PenguinHarness in minimal-core mode (`CorePlatformModule`) via per-host `allowCoreBoot`.
-  const reassembleRef: { current: (() => Promise<boolean>) | null } = { current: null };
+  // 2. Boot REAL PenguinHarness in minimal-core mode (`CorePlatformModule`) via per-host `coreOnly`.
+  const reassembleRef: { current: ((change?: ReassemblyChange) => Promise<boolean>) | null } = {
+    current: null,
+  };
 
   const config = {
     ...resolveServerConfig({ PENGUIN_HOME: opts.homeDir }),
@@ -303,20 +311,16 @@ export async function startManifestInstall(
     impl: {
       create: (ctx, context, children) =>
         platformImpl.create(ctx, context, children, (r) => {
-          reassembleRef.current = () => r();
+          reassembleRef.current = (change) => r(change);
         }),
     },
   });
 
-  const deps = await bootAppDeps(
-    config,
-    [],
-    undefined,
-    pluginHost,
-    hmrHost,
-    undefined,
-    { dir: appPluginsDir, allowCoreBoot: true },
-  );
+  const deps = await bootAppDeps(config, [], undefined, pluginHost, hmrHost, undefined, {
+    dir: appPluginsDir,
+    allowCoreBoot: true,
+    coreOnly: true,
+  });
   if (!onboardingMounted) {
     deps.hmr.dispose();
     deps.channels.dispose();
@@ -364,86 +368,105 @@ export async function startManifestInstall(
   // 5. Background installation loop with Retry support -> in-place `reassemble()` promotion.
   const completed = (async () => {
     let index = 0;
-      while (index < remaining.length) {
-        if (closed) return;
-        const pkg = remaining[index]!;
-        status = {
-          ...status,
-          phase: "installing",
-          fetched: index + ONBOARDING_PREFETCH_PKGS.length,
-          name: `${pkg.name}@${pkg.version}`,
-          error: undefined,
-        };
-        if (opts.paceMs && opts.paceMs > 0) {
-          await new Promise((r) => setTimeout(r, opts.paceMs));
-        }
-        if (closed) return;
-
-        const dest =
-          pkg.role === "library"
-            ? appPluginDest(appPluginsDir, pkg.name)
-            : pkg.role === "web"
-              ? path.join(opts.installDir, ".web-pkg")
-              : path.join(opts.installDir, "packages", ...pkg.name.split("/"));
-
-        try {
-          await fetchAndExtractPackage(pkg, dest, {
-            registry: opts.registry,
-            stageDir,
-            ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
-          });
-          if (pkg.role === "web") {
-            const distSrc = fs.existsSync(path.join(dest, "dist", "index.html"))
-              ? path.join(dest, "dist")
-              : dest;
-            await fsp.rm(webDistDir, { recursive: true, force: true });
-            await fsp.cp(distSrc, webDistDir, { recursive: true });
-          }
-          index += 1;
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          status = {
-            ...status,
-            phase: "error",
-            name: `${pkg.name}@${pkg.version}`,
-            error: message,
-          };
-          await new Promise<void>((resolve) => {
-            retryWake = resolve;
-          });
-        }
-      }
-
+    while (index < remaining.length) {
       if (closed) return;
+      const pkg = remaining[index]!;
       status = {
         ...status,
-        phase: "booting",
-        fetched: remaining.length + ONBOARDING_PREFETCH_PKGS.length,
-        name: "Starting PenguinHarness…",
+        phase: "installing",
+        fetched: index + ONBOARDING_PREFETCH_PKGS.length,
+        name: `${pkg.name}@${pkg.version}`,
         error: undefined,
       };
-      const pace = opts.paceMs ?? 0;
-      if (pace > 0) {
-        await new Promise((r) => setTimeout(r, Math.min(pace * 2, 600)));
+      if (opts.paceMs && opts.paceMs > 0) {
+        await new Promise((r) => setTimeout(r, opts.paceMs));
       }
+      if (closed) return;
 
-      // Clear temporary onboarding runtime plugin so full webDist takes over `/` cleanly,
-      // then promote CorePlatformModule -> full PlatformModule in-place via existing reassemble()!
-      hmrHost.resources.register(HMR_TEST_PLUGINS_RESOURCE_ID, null);
-      const reassemble = reassembleRef.current;
-      if (reassemble === null) {
-        throw new Error("Harness reassemble handle not available");
+      const dest =
+        pkg.role === "library"
+          ? appPluginDest(appPluginsDir, pkg.name)
+          : pkg.role === "web"
+            ? path.join(opts.installDir, ".web-pkg")
+            : path.join(opts.installDir, "packages", ...pkg.name.split("/"));
+
+      try {
+        await fetchAndExtractPackage(pkg, dest, {
+          registry: opts.registry,
+          stageDir,
+          ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
+        });
+        if (pkg.role === "web") {
+          const distSrc = fs.existsSync(path.join(dest, "dist", "index.html"))
+            ? path.join(dest, "dist")
+            : dest;
+          await fsp.rm(webDistDir, { recursive: true, force: true });
+          await fsp.cp(distSrc, webDistDir, { recursive: true });
+        }
+        index += 1;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        status = {
+          ...status,
+          phase: "error",
+          name: `${pkg.name}@${pkg.version}`,
+          error: message,
+        };
+        await new Promise<void>((resolve) => {
+          retryWake = resolve;
+        });
       }
-      const ok = await reassemble();
-      if (!ok) {
-        throw new Error("Harness failed to promote to full PlatformModule");
-      }
-      status = {
-        ...status,
-        phase: "ready",
-        name: "PenguinHarness is ready",
-      };
-      opts.onPromoted?.({ baseUrl, port });
+    }
+
+    if (closed) return;
+    status = {
+      ...status,
+      phase: "booting",
+      fetched: remaining.length + ONBOARDING_PREFETCH_PKGS.length,
+      name: "Starting PenguinHarness…",
+      error: undefined,
+    };
+    const pace = opts.paceMs ?? 0;
+    if (pace > 0) {
+      await new Promise((r) => setTimeout(r, Math.min(pace * 2, 600)));
+    }
+
+    // Promote CorePlatformModule -> full PlatformModule via `reassemble(change)` so any failure
+    // rolls back both `coreOnly` and the onboarding plugin cleanly (keeping the Retry UI alive).
+    const reassemble = reassembleRef.current;
+    if (reassemble === null) {
+      throw new Error("Harness reassemble handle not available");
+    }
+    const prevAppPlugins = hmrHost.resources.claim<AppPluginsRoot>(APP_PLUGINS_DIR_RESOURCE_ID);
+    const ok = await reassemble({
+      write: async () => {
+        if (prevAppPlugins !== undefined) {
+          hmrHost.resources.register(APP_PLUGINS_DIR_RESOURCE_ID, {
+            ...prevAppPlugins,
+            allowCoreBoot: false,
+            coreOnly: false,
+          });
+        }
+        hmrHost.resources.register(HMR_TEST_PLUGINS_RESOURCE_ID, null);
+      },
+      undo: async () => {
+        if (prevAppPlugins !== undefined) {
+          hmrHost.resources.register(APP_PLUGINS_DIR_RESOURCE_ID, prevAppPlugins);
+        }
+        hmrHost.resources.register(HMR_TEST_PLUGINS_RESOURCE_ID, pluginHost);
+      },
+    });
+    if (!ok) {
+      const message = "Harness failed to promote to full PlatformModule";
+      status = { ...status, phase: "error", error: message };
+      throw new Error(message);
+    }
+    status = {
+      ...status,
+      phase: "ready",
+      name: "PenguinHarness is ready",
+    };
+    opts.onPromoted?.({ baseUrl, port });
   })();
 
   return {

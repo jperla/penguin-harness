@@ -133,6 +133,7 @@ function createMinimalWorkbenchHost(
   ctx: WorkbenchHostContext,
   overrides: Partial<Omit<WorkbenchHost, "pageId">> = {},
   trackSubscription?: (unsub: () => void) => () => void,
+  isActive: () => boolean = () => true,
 ): WorkbenchHost {
   const unavailable = (name: string): never => {
     throw new Error(`WorkbenchHost.${name} is not available in this host`);
@@ -145,11 +146,25 @@ function createMinimalWorkbenchHost(
           const raw = overrides.subscribe!(...args);
           return trackSubscription ? trackSubscription(raw) : raw;
         };
+  const guardEffect = <A extends unknown[], R>(
+    fn: ((...args: A) => Promise<R>) | undefined,
+    name: string,
+    requireActive = false,
+  ): ((...args: A) => Promise<R>) => {
+    if (fn === undefined) return () => unavailable(name);
+    return (...args: A) => {
+      if (ctx.isDisposed()) return Promise.reject(new Error("workbench instance disposed"));
+      if (requireActive && !isActive()) {
+        return Promise.reject(new Error("workbench cannot persist state before activation"));
+      }
+      return fn(...args);
+    };
+  };
   return {
     pageId: ctx.pageId,
     listAgents: overrides.listAgents ?? (() => unavailable("listAgents")),
-    createSession: overrides.createSession ?? (() => unavailable("createSession")),
-    run: overrides.run ?? (() => unavailable("run")),
+    createSession: guardEffect(overrides.createSession, "createSession"),
+    run: guardEffect(overrides.run, "run"),
     sessionStatus: overrides.sessionStatus ?? (() => unavailable("sessionStatus")),
     sessionTitle: overrides.sessionTitle ?? (() => unavailable("sessionTitle")),
     sessionResult: overrides.sessionResult ?? (() => unavailable("sessionResult")),
@@ -157,7 +172,7 @@ function createMinimalWorkbenchHost(
     dataPaths: overrides.dataPaths ?? (() => unavailable("dataPaths")),
     socketPath: overrides.socketPath ?? (() => unavailable("socketPath")),
     getState: overrides.getState ?? (() => ctx.state.get()),
-    setState: overrides.setState ?? ((next) => ctx.state.set(next)),
+    setState: guardEffect(overrides.setState ?? ((next) => ctx.state.set(next)), "setState", true),
     log: overrides.log ?? ((message) => ctx.log(message)),
   };
 }
@@ -304,6 +319,7 @@ interface BootedSnapshot {
   manifests: readonly Manifest[];
   tree: ModuleTree;
   main: WorkbenchMain | null;
+  activate(): void;
 }
 
 @Component()
@@ -316,11 +332,20 @@ export class DirectoryWorkbench implements Workbench {
   private resources: ClassCtx["resources"] | null = null;
   private disposed = false;
   private readonly live = new Set<{ dispose(): void }>();
+  private readonly pendingBoots = new Set<() => void>();
 
   setup(ctx: ClassCtx): void {
     this.resources = ctx.resources;
     ctx.effect(() => {
       this.disposed = true;
+      for (const cancel of [...this.pendingBoots]) {
+        try {
+          cancel();
+        } catch (err) {
+          this.log.line(`[workbench] pending boot cancel error during shutdown: ${messageOf(err)}`);
+        }
+      }
+      this.pendingBoots.clear();
       for (const page of [...this.live]) {
         try {
           page.dispose();
@@ -356,7 +381,11 @@ export class DirectoryWorkbench implements Workbench {
     let stateQueue: Promise<void> = Promise.resolve();
     const stateCell = {
       get: () => stateValue,
-      set: (next: unknown, isDisposed: () => boolean) => {
+      set: (next: unknown, isDisposed: () => boolean, isActive: () => boolean) => {
+        if (isDisposed()) return Promise.reject(new Error("workbench instance disposed"));
+        if (!isActive()) {
+          return Promise.reject(new Error("workbench cannot persist state before activation"));
+        }
         const write = stateQueue
           .catch(() => undefined)
           .then(async () => {
@@ -369,6 +398,7 @@ export class DirectoryWorkbench implements Workbench {
         return write;
       },
     };
+    const pagePendingBoots = new Set<() => void>();
     let allocatedPageId: PageSource | null = null;
     const initial = await this.bootOnce(
       resolved,
@@ -376,8 +406,18 @@ export class DirectoryWorkbench implements Workbench {
       () => (allocatedPageId ??= this.allocatePageId()),
       table,
       stateCell,
+      pagePendingBoots,
       opts,
     );
+    if (this.disposed) {
+      try {
+        initial.tree.dispose();
+      } catch (err) {
+        this.log.line(`[workbench ${id}] cancelled open dispose error: ${messageOf(err)}`);
+      }
+      throw new Error("workbench service disposed");
+    }
+    initial.activate();
     const pageId = allocatedPageId!;
 
     let current = initial;
@@ -411,17 +451,21 @@ export class DirectoryWorkbench implements Workbench {
               () => pageId,
               latestTable,
               stateCell,
+              pagePendingBoots,
               opts,
             );
             if (pageDisposed || this.disposed) {
               try {
                 booted.tree.dispose();
               } catch (err) {
-                this.log.line(`[workbench ${id}] cancelled reload dispose error: ${messageOf(err)}`);
+                this.log.line(
+                  `[workbench ${id}] cancelled reload dispose error: ${messageOf(err)}`,
+                );
               }
               throw new Error("workbench page disposed");
             }
             const previous = current;
+            booted.activate();
             current = booted;
             try {
               previous.tree.dispose();
@@ -436,14 +480,18 @@ export class DirectoryWorkbench implements Workbench {
         if (pageDisposed) return;
         pageDisposed = true;
         this.live.delete(page);
+        for (const cancel of [...pagePendingBoots]) {
+          try {
+            cancel();
+          } catch (err) {
+            this.log.line(`[workbench ${id}] pending reload cancel error: ${messageOf(err)}`);
+          }
+        }
+        pagePendingBoots.clear();
         current.tree.dispose();
       },
     };
 
-    if (this.disposed) {
-      page.dispose();
-      throw new Error("workbench service disposed");
-    }
     this.live.add(page);
     return page;
   }
@@ -464,7 +512,11 @@ export class DirectoryWorkbench implements Workbench {
     id: string,
     getPageId: () => PageSource,
     table: IfaceTable,
-    stateCell: { get(): unknown; set(next: unknown, isDisposed: () => boolean): Promise<void> },
+    stateCell: {
+      get(): unknown;
+      set(next: unknown, isDisposed: () => boolean, isActive: () => boolean): Promise<void>;
+    },
+    pagePendingBoots: Set<() => void>,
     opts: WorkbenchOpenOptions,
   ): Promise<BootedSnapshot> {
     const folder = await readFolder(dir, id);
@@ -476,6 +528,7 @@ export class DirectoryWorkbench implements Workbench {
     const root = await loadWorkbenchDefs(manifests, entry, pageId, { cacheBust: folder.revision });
 
     let treeDisposed = false;
+    let activated = false;
     const subscriptions = new Set<() => void>();
     const retireSubscriptions = () => {
       for (const unsub of [...subscriptions]) {
@@ -487,6 +540,11 @@ export class DirectoryWorkbench implements Workbench {
         }
       }
     };
+    const cancelPending = () => {
+      if (treeDisposed) return;
+      treeDisposed = true;
+      retireSubscriptions();
+    };
     const trackSubscription = (raw: () => void): (() => void) => {
       if (treeDisposed) {
         try {
@@ -496,8 +554,11 @@ export class DirectoryWorkbench implements Workbench {
         }
         return () => {};
       }
+      let stopped = false;
       const stop = () => {
-        if (!subscriptions.delete(stop)) return;
+        if (stopped) return;
+        stopped = true;
+        subscriptions.delete(stop);
         raw();
       };
       subscriptions.add(stop);
@@ -511,15 +572,29 @@ export class DirectoryWorkbench implements Workbench {
       isDisposed: () => treeDisposed,
       state: {
         get: () => stateCell.get(),
-        set: (next: unknown) => stateCell.set(next, () => treeDisposed),
+        set: (next: unknown) =>
+          stateCell.set(
+            next,
+            () => treeDisposed,
+            () => activated,
+          ),
       },
       log: (message: string) => this.log.line(`[workbench ${id}] ${message}`),
     };
 
+    this.pendingBoots.add(cancelPending);
+    pagePendingBoots.add(cancelPending);
     let modules: ModuleTree;
     try {
+      if (this.disposed) throw new Error("workbench service disposed");
       const hostOverrides = opts.createHost ? await opts.createHost(hostCtx) : undefined;
-      const host = createMinimalWorkbenchHost(hostCtx, hostOverrides, trackSubscription);
+      if (treeDisposed) throw new Error("workbench page disposed");
+      const host = createMinimalWorkbenchHost(
+        hostCtx,
+        hostOverrides,
+        trackSubscription,
+        () => activated,
+      );
       modules = await bootModules(root, {
         ifaces: table,
         resources: this.resources ?? noResources,
@@ -532,9 +607,11 @@ export class DirectoryWorkbench implements Workbench {
         },
       });
     } catch (err) {
-      treeDisposed = true;
-      retireSubscriptions();
+      cancelPending();
       throw err;
+    } finally {
+      this.pendingBoots.delete(cancelPending);
+      pagePendingBoots.delete(cancelPending);
     }
 
     const tree: ModuleTree = {
@@ -546,18 +623,24 @@ export class DirectoryWorkbench implements Workbench {
         modules.dispose();
       },
     };
+    if (treeDisposed) {
+      modules.dispose();
+      throw new Error("workbench page disposed");
+    }
 
     try {
       const mainAlias = Object.entries(root.manifest.provides).find(
         ([, ref]) => ref === MAIN_IFACE,
       )?.[0];
-      const main =
-        mainAlias === undefined ? null : tree.api<WorkbenchMain>(ROOT_MODULE, mainAlias);
+      const main = mainAlias === undefined ? null : tree.api<WorkbenchMain>(ROOT_MODULE, mainAlias);
       return {
         revision: folder.revision,
         manifests,
         tree,
         main,
+        activate: () => {
+          activated = true;
+        },
       };
     } catch (err) {
       tree.dispose();

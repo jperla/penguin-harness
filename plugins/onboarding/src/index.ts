@@ -12,7 +12,8 @@ import type { Plugin } from "@prismshadow/penguin-core/plugin";
         id: "onboarding.card",
         title: "Onboarding",
         titleZh: "首次安装引导",
-        descriptionZh: "首次启动引导工作台：拉取固定清单中的发行包，并在安装完成后切换到完整 Harness。",
+        descriptionZh:
+          "首次启动引导工作台：拉取固定清单中的发行包，并在安装完成后切换到完整 Harness。",
         shortDescription: "First-launch installer workbench.",
         shortDescriptionZh: "首次启动安装引导工作台。",
         category: "utilities",

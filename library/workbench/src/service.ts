@@ -33,12 +33,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { bootModules, Component, Use } from "@prismshadow/penguin-core/kernel";
-import type {
-  ClassCtx,
-  IfaceTable,
-  Manifest,
-  ModuleTree,
-} from "@prismshadow/penguin-core/kernel";
+import type { ClassCtx, IfaceTable, Manifest, ModuleTree } from "@prismshadow/penguin-core/kernel";
 import {
   agentDir,
   installedPlugin,

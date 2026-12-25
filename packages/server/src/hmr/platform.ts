@@ -143,8 +143,10 @@ export const APP_PLUGINS_DIR = "app-plugins";
 export interface AppPluginsRoot {
   readonly dir: string;
   readonly required: readonly string[];
-  /** When true, allow booting `CorePlatformModule` if only `@prismshadow/penguin-library-db` is installed yet. */
+  /** When true, allow booting `CorePlatformModule` if only a subset of required libraries is installed yet. */
   readonly allowCoreBoot?: boolean;
+  /** When true, force `CorePlatformModule` bootstrap mode even if all package manifests already exist on disk. */
+  readonly coreOnly?: boolean;
 }
 
 /** Resource holding the host installation's `app-plugins/` directory and expected names, pinned by `app.ts`. */
@@ -618,13 +620,15 @@ async function createInner(
       selectedDir !== undefined
         ? [{ file: path.join(selectedDir, "package.json"), builtin: true, flat: true }]
         : [];
+    const forcedCoreOnly = typeof pinned !== "string" && pinned?.coreOnly === true;
     const presentSpecifiers =
-      allowCoreBoot && selectedDir !== undefined
+      (allowCoreBoot || forcedCoreOnly) && selectedDir !== undefined
         ? requiredAppPlugins.filter((name) =>
             fs.existsSync(path.join(selectedDir, ...name.split("/"), "package.json")),
           )
         : requiredAppPlugins;
-    coreOnly = allowCoreBoot && presentSpecifiers.length < requiredAppPlugins.length;
+    coreOnly =
+      forcedCoreOnly || (allowCoreBoot && presentSpecifiers.length < requiredAppPlugins.length);
     const toLoad = coreOnly ? presentSpecifiers : requiredAppPlugins;
     const loadedApp = await loadPluginSpecifiers(toLoad, appBases, {
       assetsDir,

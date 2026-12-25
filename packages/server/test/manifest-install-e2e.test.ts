@@ -29,7 +29,15 @@ function packDirToTgz(srcDir: string, outFile: string): { bytes: Buffer; integri
   const stagePkg = path.join(parent, `pkg-${path.basename(outFile, ".tgz")}`);
   fs.rmSync(stagePkg, { recursive: true, force: true });
   fs.cpSync(srcDir, stagePkg, { recursive: true, dereference: true });
-  execFileSync("tar", ["-czf", outFile, "--transform", `s|^${path.basename(stagePkg)}|package|`, "-C", parent, path.basename(stagePkg)]);
+  execFileSync("tar", [
+    "-czf",
+    outFile,
+    "--transform",
+    `s|^${path.basename(stagePkg)}|package|`,
+    "-C",
+    parent,
+    path.basename(stagePkg),
+  ]);
   fs.rmSync(stagePkg, { recursive: true, force: true });
   const bytes = fs.readFileSync(outFile);
   const integrity = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
@@ -107,7 +115,10 @@ describe("clean M3 manifest install on real minimal-core Harness", { timeout: 12
       integrity: webPacked.integrity,
     };
     packages.push(webPkg);
-    tarballMap.set(new URL(packageTarballUrl("http://127.0.0.1", webPkg)).pathname, webPacked.bytes);
+    tarballMap.set(
+      new URL(packageTarballUrl("http://127.0.0.1", webPkg)).pathname,
+      webPacked.bytes,
+    );
 
     // Inject ONE transient 503 error on @prismshadow/penguin-library-setting
     let failedSettingOnce = false;
@@ -254,8 +265,11 @@ describe("clean M3 manifest install on real minimal-core Harness", { timeout: 12
 
       // 8. `/api/workbenches/onboarding/api/status` is gone (404)
       expect(
-        (await fetch(`${live.baseUrl}/api/workbenches/onboarding/api/status`, { headers: { cookie } }))
-          .status,
+        (
+          await fetch(`${live.baseUrl}/api/workbenches/onboarding/api/status`, {
+            headers: { cookie },
+          })
+        ).status,
       ).toBe(404);
     } finally {
       await live?.close();
