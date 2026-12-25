@@ -6,7 +6,7 @@
  * hot-swap paths remain expand-only and never destroy user data or break rollbacks.
  */
 import type { DatabaseSync } from "node:sqlite";
-import { ensureColumn, type Migration } from "./migrations/migration.js";
+import type { Migration } from "./migrations/migration.js";
 import { migrate } from "./migrations/runner.js";
 import { withSavepoint } from "./savepoint.js";
 
@@ -23,16 +23,13 @@ export class CreateIndex {
 }
 
 /**
- * Idempotent additive column upgrade applied via `ensureColumn`.
+ * Single `ALTER TABLE ... ADD COLUMN ...` statement, treated as idempotent when SQLite
+ * reports `duplicate column name:` (one column per `AddColumn`).
  * New columns must be nullable or carry a `DEFAULT` so hot-swap rollbacks keep writing.
  */
 export class AddColumn {
   readonly kind = "add-column" as const;
-  constructor(
-    readonly table: string,
-    readonly column: string,
-    readonly ddl: string,
-  ) {}
+  constructor(readonly sql: string) {}
 }
 
 /** Idempotent `DROP INDEX IF EXISTS ...` for superseded derived indexes (never data). */
@@ -66,16 +63,22 @@ export function isSchemaStatement(value: unknown): value is SchemaStatement {
   switch (v.kind) {
     case "create-table":
     case "create-index":
+    case "add-column":
     case "drop-index":
       return typeof v.sql === "string";
-    case "add-column":
-      return (
-        typeof v.table === "string" && typeof v.column === "string" && typeof v.ddl === "string"
-      );
     case "expand-step":
       return typeof v.name === "string" && v.name.length > 0 && typeof v.up === "function";
     default:
       return false;
+  }
+}
+
+function execAddColumn(db: DatabaseSync, sql: string): void {
+  try {
+    db.exec(sql);
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith("duplicate column name:")) return;
+    throw err;
   }
 }
 
@@ -126,7 +129,7 @@ export function applySchemas(db: DatabaseSync, schemas: readonly DbSchema[]): vo
   if (tables.length > 0 || columns.length > 0 || indexes.length > 0 || dropIndexes.length > 0) {
     withSavepoint(db, () => {
       for (const s of tables) db.exec(s.sql);
-      for (const s of columns) ensureColumn(db, s.table, s.column, s.ddl);
+      for (const s of columns) execAddColumn(db, s.sql);
       for (const s of indexes) db.exec(s.sql);
       for (const s of dropIndexes) db.exec(s.sql);
     });

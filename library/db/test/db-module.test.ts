@@ -72,7 +72,7 @@ describe("applySchemas", () => {
       // Deliberately declared out of execution order to prove phase staging.
       new DropIndex("DROP INDEX IF EXISTS idx_items_old;"),
       new CreateIndex("CREATE INDEX IF NOT EXISTS idx_items_tag ON items(tag);"),
-      new AddColumn("items", "tag", "TEXT DEFAULT 'none'"),
+      new AddColumn("ALTER TABLE items ADD COLUMN tag TEXT DEFAULT 'none';"),
       new CreateTable("CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, tag TEXT);"),
     ];
 
