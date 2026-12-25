@@ -54,7 +54,7 @@ const HOST_IFACE = "penguin#WorkbenchHost";
 const MAIN_IFACE = "penguin#WorkbenchMain";
 const WEB_MODULE = "WebModule";
 const WEB_IFACE = "penguin.server#WebShell";
-const TABS_SLOT = "sessionTabs";
+const OPEN_WEB_SLOTS = ["sessionTabs"] as const;
 
 /** Static metadata read from `<dir>/package.json` without compiling, booting, or reserving a `pageId`. */
 export interface WorkbenchDescription {
@@ -93,12 +93,6 @@ export interface WorkbenchHostContext {
   readonly log: (message: string) => void;
 }
 
-/** Entry file and optional interface table returned by `WorkbenchOpenOptions.prepare`. */
-export interface WorkbenchPrepared {
-  readonly entry: string;
-  readonly ifaces?: IfaceTable;
-}
-
 /** Optional host bindings for `Workbench.open`. */
 export interface WorkbenchOpenOptions {
   /**
@@ -109,17 +103,6 @@ export interface WorkbenchOpenOptions {
   createHost?: (
     ctx: WorkbenchHostContext,
   ) => Partial<Omit<WorkbenchHost, "pageId">> | Promise<Partial<Omit<WorkbenchHost, "pageId">>>;
-  /**
-   * Optional pre-load preparation hook (e.g. compiling TS source folders).
-   * When omitted, `open()` loads precompiled ESM from `package.json#main` directly.
-   */
-  prepare?: (ctx: {
-    dir: string;
-    revision: string;
-    manifests: readonly Manifest[];
-    platformTable: IfaceTable;
-    now: Date;
-  }) => Promise<WorkbenchPrepared>;
 }
 
 /**
@@ -175,7 +158,8 @@ interface ParsedPackage {
   manifests: Manifest[];
 }
 
-async function readPackage(dir: string): Promise<ParsedPackage> {
+/** Reads `package.json`: verifies `"type": "module"`, parses `penguin.modules`, and extracts `main`. */
+export async function readWorkbenchPackage(dir: string): Promise<ParsedPackage> {
   const raw = JSON.parse(await fs.readFile(path.join(dir, "package.json"), "utf8")) as {
     type?: unknown;
     main?: unknown;
@@ -203,9 +187,7 @@ async function readPackage(dir: string): Promise<ParsedPackage> {
 
 async function resolvePrecompiledEntry(dir: string, main: string | null): Promise<string> {
   if (main === null) {
-    throw new Error(
-      'package.json must declare "main" pointing to a precompiled ESM entry (or pass opts.prepare for source folders)',
-    );
+    throw new Error('package.json must declare "main" pointing to a precompiled ESM entry');
   }
   const rel = main.replace(/^\.\//, "");
   if (!isSafeRelPath(rel)) {
@@ -220,13 +202,18 @@ async function resolvePrecompiledEntry(dir: string, main: string | null): Promis
 
 let importSeq = 0;
 
-async function loadDefs(
+/** Pairs declared manifests with the ESM module's default export `{ modules }` and injects `pageId`. */
+export async function loadWorkbenchDefs(
   manifests: readonly Manifest[],
   entry: string,
-  revision: string,
   pageId: PageSource,
+  opts: { cacheBust?: string; requireMain?: boolean } = {},
 ): Promise<ModuleDef> {
-  const url = `${pathToFileURL(entry).href}?rev=${encodeURIComponent(revision)}&s=${++importSeq}`;
+  const baseHref = pathToFileURL(entry).href;
+  const url =
+    opts.cacheBust !== undefined
+      ? `${baseHref}?rev=${encodeURIComponent(opts.cacheBust)}&s=${++importSeq}`
+      : baseHref;
   const mod = (await import(url)) as {
     default?: { modules?: Record<string, ModuleDef["create"] | { create: ModuleDef["create"] }> };
   };
@@ -265,6 +252,12 @@ async function loadDefs(
   if (!root) {
     throw new Error(`package.json#penguin.modules must include a module named '${ROOT_MODULE}'`);
   }
+  if (
+    opts.requireMain &&
+    !Object.values(root.manifest.provides).some((ref) => ref === MAIN_IFACE)
+  ) {
+    throw new Error(`module '${ROOT_MODULE}' must provide "${MAIN_IFACE}"`);
+  }
   return root;
 }
 
@@ -273,20 +266,24 @@ const noResources: Resources = {
   claim: () => undefined,
 };
 
-function hostDecl(table: IfaceTable): IfaceDecl {
+/** Published `WorkbenchHost` declaration from the host's interface table. */
+export function hostDecl(table: IfaceTable): IfaceDecl {
   const decl = table.ifaces[HOST_IFACE];
-  if (!decl) {
-    throw new Error(`${HOST_IFACE} is not in the platform interface table (rebuild ifaces.json)`);
-  }
+  if (!decl) throw new Error(`${HOST_IFACE} is not in ifaces.json (regenerate it)`);
   return decl;
 }
 
-function webSlotsDecl(table: IfaceTable): IfaceDecl {
-  const slot = table.ifaces[WEB_IFACE]?.slots[TABS_SLOT];
-  if (slot) {
-    return { name: "WebShell", methods: {}, slots: { [TABS_SLOT]: slot } };
+/** Published `WebModule` slots opened to workbenches from the host's interface table. */
+export function webSlotsDecl(table: IfaceTable): IfaceDecl {
+  const decl = table.ifaces[WEB_IFACE];
+  if (!decl) throw new Error(`${WEB_IFACE} is not in ifaces.json (regenerate it)`);
+  const slots: IfaceDecl["slots"] = {};
+  for (const name of OPEN_WEB_SLOTS) {
+    const slot = decl.slots[name];
+    if (!slot) throw new Error(`${WEB_IFACE} declares no slot '${name}' (regenerate it)`);
+    slots[name] = slot;
   }
-  throw new Error(`platform interface table declares no '${TABS_SLOT}' slot under ${WEB_IFACE}`);
+  return { name: "WorkbenchWebSlots", methods: {}, slots };
 }
 
 interface BootedSnapshot {
@@ -321,7 +318,7 @@ export class DirectoryWorkbench implements Workbench {
     const id = path.basename(resolved);
     const folder = await readFolder(resolved, id);
     if (folder === null) throw new WorkbenchNotFound(`no workbench at ${resolved}`);
-    const { manifests } = await readPackage(resolved);
+    const { manifests } = await readWorkbenchPackage(resolved);
     return {
       id: folder.id,
       name: folder.pkg.name,
@@ -419,20 +416,11 @@ export class DirectoryWorkbench implements Workbench {
   ): Promise<BootedSnapshot> {
     const folder = await readFolder(dir, id);
     if (folder === null) throw new WorkbenchNotFound(`no workbench at ${dir}`);
-    const { main: mainField, manifests } = await readPackage(dir);
-
-    const prepared: WorkbenchPrepared = opts.prepare
-      ? await opts.prepare({
-          dir,
-          revision: folder.revision,
-          manifests,
-          platformTable: table,
-          now: this.clock.now(),
-        })
-      : { entry: await resolvePrecompiledEntry(dir, mainField) };
+    const { main: mainField, manifests } = await readWorkbenchPackage(dir);
+    const entry = await resolvePrecompiledEntry(dir, mainField);
 
     const pageId = getPageId();
-    const root = await loadDefs(manifests, prepared.entry, folder.revision, pageId);
+    const root = await loadWorkbenchDefs(manifests, entry, pageId, { cacheBust: folder.revision });
 
     let stateValue: unknown = await readState(dir);
     let treeDisposed = false;

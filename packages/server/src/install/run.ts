@@ -12,6 +12,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { serve } from "@hono/node-server";
+import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono } from "hono";
 import type http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -23,7 +24,7 @@ import { PluginHost, type LoadedPlugin } from "@prismshadow/penguin-library-plug
 import { attachTerminalWebSocket } from "@prismshadow/penguin-library-terminal/ws";
 import type { Workbench } from "@prismshadow/penguin-library-workbench/page";
 import {
-  workbenchPageRoutes,
+  workbenchApiRouter,
   workbenchUiEntryPath,
 } from "@prismshadow/penguin-library-workbench/routes";
 import { bootAppDeps, createApp } from "../app.js";
@@ -149,7 +150,19 @@ function mountOnboardingWorkbenchPlugin(
         page.dispose();
         throw new Error(`Onboarding workbench at ${page.dir} declares no iframe sessionTab UI entry`);
       }
-      const { ui, api } = workbenchPageRoutes(page, { uiPrefix, apiPrefix });
+      const ui = new Hono();
+      ui.use(
+        "/*",
+        serveStatic({
+          root: path.join(page.dir, "ui"),
+          rewriteRequestPath: (p) => p.slice(uiPrefix.length) || "/",
+          onFound: (_file, c) => {
+            c.header("cache-control", "no-store");
+            c.header("x-penguin-page-id", page.pageId);
+          },
+        }),
+      );
+      const api = workbenchApiRouter(page, apiPrefix);
       const entry = new Hono();
       entry.get("/", () =>
         new Response(null, {

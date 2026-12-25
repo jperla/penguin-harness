@@ -21,6 +21,5 @@ export {
   type WorkbenchHostContext,
   type WorkbenchOpenOptions,
   type WorkbenchPage,
-  type WorkbenchPrepared,
 } from "./page.js";
 export { default } from "./plugin.js";

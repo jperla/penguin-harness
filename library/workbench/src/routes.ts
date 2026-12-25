@@ -47,15 +47,13 @@
  *   PUT    /layout {layout}        replace the viewer's arrangement; null restores the server's
  *                                  order (see app-center-layout.ts)
  */
-import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { Readable } from "node:stream";
 import { zipSync } from "fflate";
 import { Hono } from "hono";
 import type { Context } from "hono";
 import { agentDir } from "@prismshadow/penguin-core";
-import { containedFile, isSafeRelPath } from "@prismshadow/penguin-library-http/contained-file";
+import { isSafeRelPath } from "@prismshadow/penguin-library-http/contained-file";
 import type {
   AppCenterLayoutResponse,
   AppCenterResponse,
@@ -102,7 +100,7 @@ import { etagMatches, isPageSdkName, PAGE_SDK_CONTENT_TYPE, pageSdkFile } from "
 import { contributedAppIcon, WorkbenchNotFound } from "./service.js";
 import { workbenchManifest } from "./manifest.js";
 import type { WorkbenchPage } from "./page.js";
-import { isWorkbenchId, readFolder, UI_DIR, workbenchesDir } from "./store.js";
+import { isWorkbenchId, readFolder, workbenchesDir } from "./store.js";
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -838,49 +836,22 @@ export function workbenchUiEntryPath(page: WorkbenchPage): string | null {
   return null;
 }
 
-function stripMountPrefix(fullPath: string, prefix: string): string {
-  const clean = prefix.replace(/\/+$/, "");
-  if (!clean) return fullPath || "/";
-  if (fullPath === clean) return "/";
-  return fullPath.startsWith(`${clean}/`) ? fullPath.slice(clean.length) : fullPath;
-}
-
 /**
- * Single-page sibling Hono routes (`<base>/ui/*` + `<base>/api/*`) over a live `WorkbenchPage`,
- * sharing this module's `MIME` table, sanitized `readWorkbenchRequest`, and `respond` encoder.
+ * Single-page API Hono router (`<base>/api/*`) over a live `WorkbenchPage`, sharing this module's
+ * sanitized `readWorkbenchRequest` and `respond` encoder (static `ui/*` belongs to standard static middleware).
  */
-export function workbenchPageRoutes(
-  page: WorkbenchPage,
-  opts: { uiPrefix: string; apiPrefix: string },
-): { ui: Hono; api: Hono } {
-  const uiRoot = path.join(page.dir, UI_DIR);
-
-  const ui = new Hono();
-  ui.get("/*", async (c) => {
-    const sub = stripMountPrefix(c.req.path, opts.uiPrefix).replace(/^\/+/, "");
-    const rel = sub === "" ? "index.html" : sub;
-    if (!isSafeRelPath(rel)) return new Response("Not Found", { status: 404 });
-    const file = await containedFile(uiRoot, rel);
-    if (file === null) return new Response("Not Found", { status: 404 });
-    const ext = path.extname(file).toLowerCase();
-    const stream = Readable.toWeb(fsSync.createReadStream(file)) as ReadableStream<Uint8Array>;
-    return new Response(stream, {
-      status: 200,
-      headers: {
-        "content-type": MIME[ext] ?? "application/octet-stream",
-        "cache-control": "no-store",
-        "x-penguin-page-id": page.pageId,
-      },
-    });
-  });
-
+export function workbenchApiRouter(page: WorkbenchPage, apiPrefix: string): Hono {
+  const cleanPrefix = apiPrefix.replace(/\/+$/, "");
   const api = new Hono();
   api.all("/*", async (c) => {
     const main = page.main;
     if (main === null) return c.json({ error: "workbench_has_no_main" }, 404);
-    const request = await readWorkbenchRequest(c, stripMountPrefix(c.req.path, opts.apiPrefix));
-    return respond(await main.handle(request), { "x-penguin-page-id": page.pageId });
+    const sub = c.req.path.startsWith(`${cleanPrefix}/`)
+      ? c.req.path.slice(cleanPrefix.length)
+      : "/";
+    return respond(await main.handle(await readWorkbenchRequest(c, sub)), {
+      "x-penguin-page-id": page.pageId,
+    });
   });
-
-  return { ui, api };
+  return api;
 }
