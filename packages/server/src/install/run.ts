@@ -255,6 +255,15 @@ export async function startManifestInstall(
   };
   let retryWake: (() => void) | null = null;
   let closed = false;
+  const downloadAbort = new AbortController();
+  const baseFetch = opts.fetchImpl ?? globalThis.fetch;
+  const cancellableFetch: typeof fetch = (input, init) => {
+    const signal =
+      init?.signal != null
+        ? AbortSignal.any([init.signal, downloadAbort.signal])
+        : downloadAbort.signal;
+    return baseFetch(input, { ...init, signal });
+  };
 
   let onboardingMounted = false;
   const pluginHost = new PluginHost();
@@ -380,7 +389,7 @@ export async function startManifestInstall(
         await fetchAndExtractPackage(pkg, dest, {
           registry: opts.registry,
           stageDir,
-          ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
+          fetchImpl: cancellableFetch,
         });
         if (pkg.role === "web") {
           const distSrc = fs.existsSync(path.join(dest, "dist", "index.html"))
@@ -477,6 +486,7 @@ export async function startManifestInstall(
     getStatus: () => ({ ...status }),
     async close() {
       closed = true;
+      downloadAbort.abort();
       if (retryWake) {
         const w = retryWake;
         retryWake = null;

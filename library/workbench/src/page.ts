@@ -9,7 +9,8 @@
  *   a `pageId`.
  * - `open(dir, opts?)` boots a precompiled ESM folder (`package.json#main`) into a live
  *   `WorkbenchPage`, reserving a `pageId` via `ScopeIds` unless the caller supplies one (for
- *   immutable-directory hot reloads: `open(newDir, { pageId: oldPage.pageId })` then `oldPage.dispose()`).
+ *   immutable-directory hot reloads: `open(newDir, { pageId: oldPage.pageId, createHost })` bound
+ *   to the same shared state store, then `oldPage.dispose()`).
  * - `page.dispose()` disposes the module tree (idempotent).
  */
 import fs from "node:fs/promises";
@@ -92,6 +93,8 @@ export interface WorkbenchOpenOptions {
   /**
    * Reuse an existing `pageId` when swapping to a new immutable directory (e.g. a compiled
    * `.build/<rev>` or upgraded package folder). When omitted, `Workbench` allocates a fresh ID.
+   * For stateful swaps across different directories, bind `getState` / `setState` to a shared
+   * state store via `createHost` (otherwise the default `state.json` is scoped to `dir`).
    */
   pageId?: PageSource;
   /**
@@ -352,20 +355,26 @@ export class DirectoryWorkbench implements Workbench {
       log: (message: string) => this.log.line(`[workbench ${id}] ${message}`),
     };
 
-    const hostOverrides = opts.createHost ? await opts.createHost(hostCtx) : undefined;
-    if (this.disposed) throw new Error("workbench service disposed");
-    const host = createMinimalWorkbenchHost(hostCtx, hostOverrides);
-    const tree = await bootModules(root, {
-      ifaces: table,
-      resources: this.resources ?? noResources,
-      published: {
-        ifaces: {
-          [HOST_MODULE]: { host: hostDecl(table) },
-          [WEB_MODULE]: { web: webSlotsDecl(table) },
+    let tree: ModuleTree;
+    try {
+      const hostOverrides = opts.createHost ? await opts.createHost(hostCtx) : undefined;
+      if (this.disposed) throw new Error("workbench service disposed");
+      const host = createMinimalWorkbenchHost(hostCtx, hostOverrides);
+      tree = await bootModules(root, {
+        ifaces: table,
+        resources: this.resources ?? noResources,
+        published: {
+          ifaces: {
+            [HOST_MODULE]: { host: hostDecl(table) },
+            [WEB_MODULE]: { web: webSlotsDecl(table) },
+          },
+          values: { [HOST_MODULE]: { host }, [WEB_MODULE]: { web: {} } },
         },
-        values: { [HOST_MODULE]: { host }, [WEB_MODULE]: { web: {} } },
-      },
-    });
+      });
+    } catch (err) {
+      pageDisposed = true;
+      throw err;
+    }
     if (this.disposed) {
       pageDisposed = true;
       tree.dispose();
