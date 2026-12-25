@@ -3,6 +3,7 @@
 - **Date:** 2026-12-25
 - **Type:** feature
 - **Scope:** `library/workbench`, `packages/server`, `plugins/onboarding`, `packages/core`
+- **PR:** [#2509](https://github.com/Prism-Shadow/penguin-harness/pull/2509)
 
 [中文版](2026-12-25-workbench-directory-opener.zh.md)
 
