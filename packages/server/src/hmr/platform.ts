@@ -628,11 +628,14 @@ async function createInner(
     const toLoad = coreOnly ? presentSpecifiers : requiredAppPlugins;
     const loadedApp = await loadPluginSpecifiers(toLoad, appBases, {
       assetsDir,
-      strict: true,
+      strict: !coreOnly,
     });
     if (loadedApp.failed.size > 0) {
       const details = [...loadedApp.failed.entries()].map(([s, r]) => `'${s}': ${r}`).join("; ");
-      throw new Error(`App plugin failed to load: ${details}`);
+      if (!coreOnly) {
+        throw new Error(`App plugin failed to load: ${details}`);
+      }
+      console.warn(`[platform] core-only boot deferred unreadable app plugin(s): ${details}`);
     }
     for (const entry of loadedApp.loaded) {
       if (entry.replaces.length > 0) {
@@ -716,7 +719,7 @@ async function createInner(
           machineId,
           adoptable,
           coreOnly
-            ? kept.modules
+            ? applyModuleReplacements(kept.modules, kept.replacements)
             : [...applyModuleReplacements(appHost.modules(), kept.replacements), ...kept.modules],
           kept.replacements,
           reassemble,

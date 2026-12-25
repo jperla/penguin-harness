@@ -7,12 +7,12 @@
  *
  * - `describe(dir)` reads `<dir>/package.json` statically without compiling, booting, or reserving
  *   a `pageId`.
- * - `open(dir, opts?)` boots the folder into a live `WorkbenchPage`, reserving a `pageId` via
- *   `ScopeIds` and publishing it only once boot succeeds. Precompiled ESM packages (`package.json`
- *   `main`) load directly with zero TypeScript compiler dependency; source-only folders plug in a
- *   `prepare` hook (such as `compileSourceWorkbench` in `./compile.js`).
- * - `page.reload()` hot-swaps the module tree in place while keeping the same `pageId` and
- *   retaining the previous live instance on failure.
+ * - `open(dir, opts?)` boots a precompiled ESM folder (`package.json#main`) into a live
+ *   `WorkbenchPage`, reserving a `pageId` via `ScopeIds` and publishing it only once boot succeeds.
+ * - `page.reload()` hot-swaps the module tree in place while keeping the same `pageId`, sharing the
+ *   live state cell across generations, and retaining the previous live instance on failure. Because
+ *   Node's ESM loader invalidates only the cache-busted entry specifier, reloadable precompiled
+ *   packages must bundle package-local modules into their `package.json#main` entry.
  * - `page.dispose()` disposes the module tree and retires the live `pageId` so a subsequent
  *   `open(dir)` allocates a fresh ID.
  */
@@ -74,7 +74,11 @@ export interface WorkbenchPage {
   readonly tree: ModuleTree;
   /** Root module's `WorkbenchMain` handler, or `null` when the package provides none. */
   readonly main: WorkbenchMain | null;
-  /** Serialized in-place reload: keeps the same `pageId` and preserves the previous `tree` on failure. */
+  /**
+   * Serialized in-place reload: keeps the same `pageId`, shares live `state.json` state, and
+   * preserves the previous `tree` on failure. Reloadable precompiled workbenches must bundle
+   * package-local code into `package.json#main` (Node ESM invalidates only the entry URL).
+   */
   reload(): Promise<void>;
   /** Disposes the module tree and retires this live Page (idempotent). */
   dispose(): void;
@@ -128,10 +132,19 @@ export abstract class Workbench {
 function createMinimalWorkbenchHost(
   ctx: WorkbenchHostContext,
   overrides: Partial<Omit<WorkbenchHost, "pageId">> = {},
+  trackSubscription?: (unsub: () => void) => () => void,
 ): WorkbenchHost {
   const unavailable = (name: string): never => {
     throw new Error(`WorkbenchHost.${name} is not available in this host`);
   };
+  const subscribe: WorkbenchHost["subscribe"] =
+    overrides.subscribe === undefined
+      ? () => unavailable("subscribe")
+      : (...args) => {
+          if (ctx.isDisposed()) return () => {};
+          const raw = overrides.subscribe!(...args);
+          return trackSubscription ? trackSubscription(raw) : raw;
+        };
   return {
     pageId: ctx.pageId,
     listAgents: overrides.listAgents ?? (() => unavailable("listAgents")),
@@ -140,7 +153,7 @@ function createMinimalWorkbenchHost(
     sessionStatus: overrides.sessionStatus ?? (() => unavailable("sessionStatus")),
     sessionTitle: overrides.sessionTitle ?? (() => unavailable("sessionTitle")),
     sessionResult: overrides.sessionResult ?? (() => unavailable("sessionResult")),
-    subscribe: overrides.subscribe ?? (() => unavailable("subscribe")),
+    subscribe,
     dataPaths: overrides.dataPaths ?? (() => unavailable("dataPaths")),
     socketPath: overrides.socketPath ?? (() => unavailable("socketPath")),
     getState: overrides.getState ?? (() => ctx.state.get()),
@@ -308,7 +321,13 @@ export class DirectoryWorkbench implements Workbench {
     this.resources = ctx.resources;
     ctx.effect(() => {
       this.disposed = true;
-      for (const page of [...this.live]) page.dispose();
+      for (const page of [...this.live]) {
+        try {
+          page.dispose();
+        } catch (err) {
+          this.log.line(`[workbench] page dispose error during shutdown: ${messageOf(err)}`);
+        }
+      }
       this.live.clear();
     });
   }
@@ -333,12 +352,30 @@ export class DirectoryWorkbench implements Workbench {
     const resolved = this.resolveDir(dir);
     const id = path.basename(resolved);
     const table = this.platformTable.table();
+    let stateValue: unknown = await readState(resolved);
+    let stateQueue: Promise<void> = Promise.resolve();
+    const stateCell = {
+      get: () => stateValue,
+      set: (next: unknown, isDisposed: () => boolean) => {
+        const write = stateQueue
+          .catch(() => undefined)
+          .then(async () => {
+            if (isDisposed()) throw new Error("workbench instance disposed");
+            const normalized = next ?? null;
+            await writeState(resolved, normalized);
+            stateValue = normalized;
+          });
+        stateQueue = write;
+        return write;
+      },
+    };
     let allocatedPageId: PageSource | null = null;
     const initial = await this.bootOnce(
       resolved,
       id,
       () => (allocatedPageId ??= this.allocatePageId()),
       table,
+      stateCell,
       opts,
     );
     const pageId = allocatedPageId!;
@@ -360,7 +397,7 @@ export class DirectoryWorkbench implements Workbench {
         return current.tree;
       },
       get main() {
-        return current.main;
+        return pageDisposed ? null : current.main;
       },
       reload: () => {
         const next = reloadQueue
@@ -368,14 +405,29 @@ export class DirectoryWorkbench implements Workbench {
           .then(async () => {
             if (pageDisposed || this.disposed) throw new Error("workbench page disposed");
             const latestTable = this.platformTable.table();
-            const booted = await this.bootOnce(resolved, id, () => pageId, latestTable, opts);
+            const booted = await this.bootOnce(
+              resolved,
+              id,
+              () => pageId,
+              latestTable,
+              stateCell,
+              opts,
+            );
             if (pageDisposed || this.disposed) {
-              booted.tree.dispose();
+              try {
+                booted.tree.dispose();
+              } catch (err) {
+                this.log.line(`[workbench ${id}] cancelled reload dispose error: ${messageOf(err)}`);
+              }
               throw new Error("workbench page disposed");
             }
             const previous = current;
             current = booted;
-            previous.tree.dispose();
+            try {
+              previous.tree.dispose();
+            } catch (err) {
+              this.log.line(`[workbench ${id}] previous tree dispose error: ${messageOf(err)}`);
+            }
           });
         reloadQueue = next;
         return next;
@@ -412,6 +464,7 @@ export class DirectoryWorkbench implements Workbench {
     id: string,
     getPageId: () => PageSource,
     table: IfaceTable,
+    stateCell: { get(): unknown; set(next: unknown, isDisposed: () => boolean): Promise<void> },
     opts: WorkbenchOpenOptions,
   ): Promise<BootedSnapshot> {
     const folder = await readFolder(dir, id);
@@ -422,42 +475,74 @@ export class DirectoryWorkbench implements Workbench {
     const pageId = getPageId();
     const root = await loadWorkbenchDefs(manifests, entry, pageId, { cacheBust: folder.revision });
 
-    let stateValue: unknown = await readState(dir);
     let treeDisposed = false;
+    const subscriptions = new Set<() => void>();
+    const retireSubscriptions = () => {
+      for (const unsub of [...subscriptions]) {
+        subscriptions.delete(unsub);
+        try {
+          unsub();
+        } catch (err) {
+          this.log.line(`[workbench ${id}] subscription cleanup error: ${messageOf(err)}`);
+        }
+      }
+    };
+    const trackSubscription = (raw: () => void): (() => void) => {
+      if (treeDisposed) {
+        try {
+          raw();
+        } catch {
+          // Already retiring.
+        }
+        return () => {};
+      }
+      const stop = () => {
+        if (!subscriptions.delete(stop)) return;
+        raw();
+      };
+      subscriptions.add(stop);
+      return stop;
+    };
+
     const hostCtx: WorkbenchHostContext = {
       id,
       dir,
       pageId,
       isDisposed: () => treeDisposed,
       state: {
-        get: () => stateValue,
-        set: async (next: unknown) => {
-          if (treeDisposed) throw new Error("workbench instance disposed");
-          await writeState(dir, next ?? null);
-          stateValue = next ?? null;
-        },
+        get: () => stateCell.get(),
+        set: (next: unknown) => stateCell.set(next, () => treeDisposed),
       },
       log: (message: string) => this.log.line(`[workbench ${id}] ${message}`),
     };
-    const hostOverrides = opts.createHost ? await opts.createHost(hostCtx) : undefined;
-    const host = createMinimalWorkbenchHost(hostCtx, hostOverrides);
 
-    const modules = await bootModules(root, {
-      ifaces: table,
-      resources: this.resources ?? noResources,
-      published: {
-        ifaces: {
-          [HOST_MODULE]: { host: hostDecl(table) },
-          [WEB_MODULE]: { web: webSlotsDecl(table) },
+    let modules: ModuleTree;
+    try {
+      const hostOverrides = opts.createHost ? await opts.createHost(hostCtx) : undefined;
+      const host = createMinimalWorkbenchHost(hostCtx, hostOverrides, trackSubscription);
+      modules = await bootModules(root, {
+        ifaces: table,
+        resources: this.resources ?? noResources,
+        published: {
+          ifaces: {
+            [HOST_MODULE]: { host: hostDecl(table) },
+            [WEB_MODULE]: { web: webSlotsDecl(table) },
+          },
+          values: { [HOST_MODULE]: { host }, [WEB_MODULE]: { web: {} } },
         },
-        values: { [HOST_MODULE]: { host }, [WEB_MODULE]: { web: {} } },
-      },
-    });
+      });
+    } catch (err) {
+      treeDisposed = true;
+      retireSubscriptions();
+      throw err;
+    }
 
     const tree: ModuleTree = {
       ...modules,
       dispose: () => {
+        if (treeDisposed) return;
         treeDisposed = true;
+        retireSubscriptions();
         modules.dispose();
       },
     };

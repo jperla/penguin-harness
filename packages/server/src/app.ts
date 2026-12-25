@@ -252,7 +252,7 @@ export async function bootAppDeps(
   testPlugins?: PluginHost,
   host?: ServerHmrHost,
   control?: Hmr<PlatformApi>,
-  appPluginsDir?: string,
+  appPluginsDir?: string | { dir: string; allowCoreBoot?: boolean },
 ): Promise<ServerBoot> {
   const db = openDatabase(config.dbPath);
   const ownedHmr = host === undefined;
@@ -398,8 +398,14 @@ export async function bootAppDeps(
     }
     const hostAppPluginsDir = defaultAppPluginsDir();
     const appPlugins: AppPluginsRoot = {
-      dir: appPluginsDir ?? hostAppPluginsDir,
+      dir:
+        typeof appPluginsDir === "string"
+          ? appPluginsDir
+          : (appPluginsDir?.dir ?? hostAppPluginsDir),
       required: readAppPluginNames(hostAppPluginsDir),
+      ...(typeof appPluginsDir === "object" && appPluginsDir.allowCoreBoot !== undefined
+        ? { allowCoreBoot: appPluginsDir.allowCoreBoot }
+        : {}),
     };
     unregisters.push(activeHmr.resources.register(APP_PLUGINS_DIR_RESOURCE_ID, appPlugins));
 

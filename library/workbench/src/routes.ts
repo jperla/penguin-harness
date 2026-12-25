@@ -844,12 +844,13 @@ export function workbenchApiRouter(page: WorkbenchPage, apiPrefix: string): Hono
   const cleanPrefix = apiPrefix.replace(/\/+$/, "");
   const api = new Hono();
   api.all("/*", async (c) => {
-    const main = page.main;
-    if (main === null) return c.json({ error: "workbench_has_no_main" }, 404);
     const sub = c.req.path.startsWith(`${cleanPrefix}/`)
       ? c.req.path.slice(cleanPrefix.length)
       : "/";
-    return respond(await main.handle(await readWorkbenchRequest(c, sub)), {
+    const request = await readWorkbenchRequest(c, sub);
+    const main = page.main;
+    if (main === null) return c.json({ error: "workbench_has_no_main" }, 404);
+    return respond(await main.handle(request), {
       "x-penguin-page-id": page.pageId,
     });
   });

@@ -20,6 +20,7 @@ import { parseManifest, type ModuleDef } from "@prismshadow/penguin-core/kernel"
 import { HmrHost } from "@prismshadow/penguin-hmr";
 import type { Auth } from "@prismshadow/penguin-library-auth";
 import { originRule } from "@prismshadow/penguin-library-http/public-origin";
+import { containedFile } from "@prismshadow/penguin-library-http/contained-file";
 import { PluginHost, type LoadedPlugin } from "@prismshadow/penguin-library-plugin/host";
 import { attachTerminalWebSocket } from "@prismshadow/penguin-library-terminal/ws";
 import type { Workbench } from "@prismshadow/penguin-library-workbench/page";
@@ -49,6 +50,7 @@ const ONBOARDING_PREFETCH_PKGS = [
   "@prismshadow/penguin-library-workbench",
 ] as const;
 const ONBOARDING_PREFETCH_SET = new Set<string>(ONBOARDING_PREFETCH_PKGS);
+const INTEGRITY_MARKER = ".penguin-integrity";
 export const ONBOARDING_WORKBENCH_PREFIX = "/api/workbenches/onboarding";
 
 export interface OnboardingStatus {
@@ -115,6 +117,7 @@ async function ensureAppPluginsManifest(
 function mountOnboardingWorkbenchPlugin(
   workbenchDir: string,
   controller: OnboardingController,
+  onMounted: () => void,
 ): LoadedPlugin {
   const uiPrefix = `${ONBOARDING_WORKBENCH_PREFIX}/ui`;
   const apiPrefix = `${ONBOARDING_WORKBENCH_PREFIX}/api`;
@@ -146,11 +149,29 @@ function mountOnboardingWorkbenchPlugin(
       });
       ctx.effect(() => page.dispose());
       const uiEntryRel = workbenchUiEntryPath(page);
-      if (uiEntryRel === null) {
+      if (
+        uiEntryRel === null ||
+        !uiEntryRel.startsWith("ui/") ||
+        (await containedFile(page.dir, uiEntryRel)) === null
+      ) {
         page.dispose();
-        throw new Error(`Onboarding workbench at ${page.dir} declares no iframe sessionTab UI entry`);
+        throw new Error(`Onboarding workbench at ${page.dir} declares no contained ui/* iframe entry`);
       }
       const ui = new Hono();
+      ui.use("/*", async (c, next) => {
+        if (c.req.method !== "GET" && c.req.method !== "HEAD") return next();
+        let decoded: string;
+        try {
+          decoded = decodeURIComponent(c.req.path.slice(uiPrefix.length));
+        } catch {
+          return new Response("Not Found", { status: 404 });
+        }
+        const rel = decoded.replace(/^\/+/, "") || "index.html";
+        if ((await containedFile(page.dir, `ui/${rel}`)) === null) {
+          return new Response("Not Found", { status: 404 });
+        }
+        return next();
+      });
       ui.use(
         "/*",
         serveStatic({
@@ -174,6 +195,7 @@ function mountOnboardingWorkbenchPlugin(
           },
         }),
       );
+      onMounted();
       return {
         api: {},
         bind: {
@@ -200,19 +222,26 @@ export async function startManifestInstall(
   await ensureAppPluginsManifest(appPluginsDir, manifestLibraries);
 
   // 1. Stage the minimal libraries onboarding requires (`db`, `scope`, `workbench`) before booting
-  //    `CorePlatformModule`; `platform.ts` admits them purely via manifest dependency satisfaction.
+  //    `CorePlatformModule`; reuse a previously staged copy only when its recorded manifest integrity matches.
   for (const coreName of ONBOARDING_PREFETCH_PKGS) {
     const corePkg = manifest.packages.find((p) => p.name === coreName);
     if (!corePkg) {
       throw new Error(`Release manifest must include ${coreName}`);
     }
     const coreDest = appPluginDest(appPluginsDir, corePkg.name);
-    if (!fs.existsSync(path.join(coreDest, "package.json"))) {
+    const expectedMarker = `${corePkg.name}@${corePkg.version}:${corePkg.integrity}`;
+    const markerFile = path.join(coreDest, INTEGRITY_MARKER);
+    const verified =
+      fs.existsSync(path.join(coreDest, "package.json")) &&
+      fs.existsSync(markerFile) &&
+      fs.readFileSync(markerFile, "utf8").trim() === expectedMarker;
+    if (!verified) {
       await fetchAndExtractPackage(corePkg, coreDest, {
         registry: opts.registry,
         stageDir,
         ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
       });
+      await fsp.writeFile(markerFile, `${expectedMarker}\n`, "utf8");
     }
   }
 
@@ -234,25 +263,30 @@ export async function startManifestInstall(
   let retryWake: (() => void) | null = null;
   let closed = false;
 
+  let onboardingMounted = false;
   const pluginHost = new PluginHost();
   pluginHost.use(
-    mountOnboardingWorkbenchPlugin(opts.onboardingWorkbenchDir, {
-      getStatus: () => ({ ...status }),
-      requestRetry: () => {
-        if (status.phase !== "error" || retryWake === null) return false;
-        const wake = retryWake;
-        retryWake = null;
-        status = { ...status, phase: "installing", error: undefined };
-        wake();
-        return true;
+    mountOnboardingWorkbenchPlugin(
+      opts.onboardingWorkbenchDir,
+      {
+        getStatus: () => ({ ...status }),
+        requestRetry: () => {
+          if (status.phase !== "error" || retryWake === null) return false;
+          const wake = retryWake;
+          retryWake = null;
+          status = { ...status, phase: "installing", error: undefined };
+          wake();
+          return true;
+        },
       },
-    }),
+      () => {
+        onboardingMounted = true;
+      },
+    ),
   );
 
-  // 2. Boot REAL PenguinHarness in minimal-core mode (`CorePlatformModule`).
+  // 2. Boot REAL PenguinHarness in minimal-core mode (`CorePlatformModule`) via per-host `allowCoreBoot`.
   const reassembleRef: { current: (() => Promise<boolean>) | null } = { current: null };
-  const prevAllowCore = process.env.PENGUIN_ALLOW_CORE_BOOT;
-  process.env.PENGUIN_ALLOW_CORE_BOOT = "1";
 
   const config = {
     ...resolveServerConfig({ PENGUIN_HOME: opts.homeDir }),
@@ -281,8 +315,14 @@ export async function startManifestInstall(
     pluginHost,
     hmrHost,
     undefined,
-    appPluginsDir,
+    { dir: appPluginsDir, allowCoreBoot: true },
   );
+  if (!onboardingMounted) {
+    deps.hmr.dispose();
+    deps.channels.dispose();
+    deps.db.close();
+    throw new Error("Core boot succeeded without mounting OnboardingWorkbenchRoutes");
+  }
   const app = createApp(deps);
 
   // 3. Seed real admin + mint real one-time /api/auth/claim token (ZERO edits to library/auth).
@@ -323,8 +363,7 @@ export async function startManifestInstall(
 
   // 5. Background installation loop with Retry support -> in-place `reassemble()` promotion.
   const completed = (async () => {
-    try {
-      let index = 0;
+    let index = 0;
       while (index < remaining.length) {
         if (closed) return;
         const pkg = remaining[index]!;
@@ -405,10 +444,6 @@ export async function startManifestInstall(
         name: "PenguinHarness is ready",
       };
       opts.onPromoted?.({ baseUrl, port });
-    } finally {
-      if (prevAllowCore === undefined) delete process.env.PENGUIN_ALLOW_CORE_BOOT;
-      else process.env.PENGUIN_ALLOW_CORE_BOOT = prevAllowCore;
-    }
   })();
 
   return {

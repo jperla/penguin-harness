@@ -57,7 +57,7 @@ async function bootWorkbench() {
       values: {
         Host: {
           scopeIds,
-          clock: { now: () => new Date("2026-12-25T08:00:00.000Z") },
+          clock: { now: () => new Date(2026, 11, 25, 12, 0, 0) },
           log: { line: () => undefined },
           platformTable: { table: () => hostTable },
         },
