@@ -145,8 +145,8 @@ export interface AppPluginsRoot {
   readonly required: readonly string[];
   /** When true, allow booting `CorePlatformModule` if only a subset of required libraries is installed yet. */
   readonly allowCoreBoot?: boolean;
-  /** When true, force `CorePlatformModule` bootstrap mode even if all package manifests already exist on disk. */
-  readonly coreOnly?: boolean;
+  /** When set, force `CorePlatformModule` bootstrap mode and load only these verified specifiers. */
+  readonly coreSpecifiers?: readonly string[];
 }
 
 /** Resource holding the host installation's `app-plugins/` directory and expected names, pinned by `app.ts`. */
@@ -620,19 +620,27 @@ async function createInner(
       selectedDir !== undefined
         ? [{ file: path.join(selectedDir, "package.json"), builtin: true, flat: true }]
         : [];
-    const forcedCoreOnly = typeof pinned !== "string" && pinned?.coreOnly === true;
+    const pinnedCore =
+      typeof pinned !== "string" &&
+      pinned?.coreSpecifiers !== undefined &&
+      pinned.coreSpecifiers.length > 0
+        ? pinned.coreSpecifiers
+        : null;
     const presentSpecifiers =
-      (allowCoreBoot || forcedCoreOnly) && selectedDir !== undefined
-        ? requiredAppPlugins.filter((name) =>
-            fs.existsSync(path.join(selectedDir, ...name.split("/"), "package.json")),
-          )
-        : requiredAppPlugins;
+      pinnedCore !== null
+        ? pinnedCore
+        : allowCoreBoot && selectedDir !== undefined
+          ? requiredAppPlugins.filter((name) =>
+              fs.existsSync(path.join(selectedDir, ...name.split("/"), "package.json")),
+            )
+          : requiredAppPlugins;
     coreOnly =
-      forcedCoreOnly || (allowCoreBoot && presentSpecifiers.length < requiredAppPlugins.length);
+      pinnedCore !== null ||
+      (allowCoreBoot && presentSpecifiers.length < requiredAppPlugins.length);
     const toLoad = coreOnly ? presentSpecifiers : requiredAppPlugins;
     const loadedApp = await loadPluginSpecifiers(toLoad, appBases, {
       assetsDir,
-      strict: !coreOnly,
+      strict: true,
     });
     if (loadedApp.failed.size > 0) {
       const details = [...loadedApp.failed.entries()].map(([s, r]) => `'${s}': ${r}`).join("; ");
@@ -643,15 +651,9 @@ async function createInner(
     }
     for (const entry of loadedApp.loaded) {
       if (entry.replaces.length > 0) {
-        if (!coreOnly) {
-          throw new Error(
-            `App plugin '${entry.specifier}' must provide modules directly, not replacements`,
-          );
-        }
-        console.warn(
-          `[platform] core-only boot skipped app plugin '${entry.specifier}' declaring replacements`,
+        throw new Error(
+          `App plugin '${entry.specifier}' must provide modules directly, not replacements`,
         );
-        continue;
       }
       appHost.use(entry);
     }

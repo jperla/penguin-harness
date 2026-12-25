@@ -291,7 +291,7 @@ export async function startManifestInstall(
     ),
   );
 
-  // 2. Boot REAL PenguinHarness in minimal-core mode (`CorePlatformModule`) via per-host `coreOnly`.
+  // 2. Boot REAL PenguinHarness in minimal-core mode (`CorePlatformModule`) pinned to verified prefetch libs.
   const reassembleRef: { current: ((change?: ReassemblyChange) => Promise<boolean>) | null } = {
     current: null,
   };
@@ -319,7 +319,7 @@ export async function startManifestInstall(
   const deps = await bootAppDeps(config, [], undefined, pluginHost, hmrHost, undefined, {
     dir: appPluginsDir,
     allowCoreBoot: true,
-    coreOnly: true,
+    coreSpecifiers: ONBOARDING_PREFETCH_PKGS,
   });
   if (!onboardingMounted) {
     deps.hmr.dispose();
@@ -443,9 +443,9 @@ export async function startManifestInstall(
         write: async () => {
           if (prevAppPlugins !== undefined) {
             hmrHost.resources.register(APP_PLUGINS_DIR_RESOURCE_ID, {
-              ...prevAppPlugins,
+              dir: prevAppPlugins.dir,
+              required: prevAppPlugins.required,
               allowCoreBoot: false,
-              coreOnly: false,
             });
           }
           hmrHost.resources.register(HMR_TEST_PLUGINS_RESOURCE_ID, null);
@@ -457,7 +457,7 @@ export async function startManifestInstall(
           hmrHost.resources.register(HMR_TEST_PLUGINS_RESOURCE_ID, pluginHost);
         },
       });
-      if (ok) break;
+      if (ok || closed) break;
       status = {
         ...status,
         phase: "error",
@@ -497,6 +497,7 @@ export async function startManifestInstall(
         w();
       }
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      await completed.catch(() => undefined);
       try {
         deps.hmr.dispose();
         deps.channels.dispose();

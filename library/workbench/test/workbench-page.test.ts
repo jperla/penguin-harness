@@ -236,13 +236,16 @@ describe("Workbench directory contract and #2243 pageId lifecycle", () => {
       keep: "live",
     });
 
-    // A provisional reload candidate that tries to write state before failing must not corrupt live state.
+    // A provisional reload candidate that mutates getState() or writes state before failing must
+    // not corrupt either the retained live page's in-memory state or state.json on disk.
     await fsp.writeFile(
       path.join(dir, "dist", "index.js"),
       `export default {
         modules: {
           Workbench: {
             async create(ctx) {
+              const s = ctx.use.host.getState();
+              if (s && typeof s === "object") s.keep = "mutated";
               await ctx.use.host.setState({ corrupted: true });
               throw new Error("boom");
             },
@@ -251,6 +254,12 @@ describe("Workbench directory contract and #2243 pageId lifecycle", () => {
       };\n`,
     );
     await expect(page.reload()).rejects.toThrow("workbench cannot persist state before activation");
+    expect(
+      (await page.main!.handle({ method: "GET", path: "/", query: {}, headers: {}, body: null }))
+        .body,
+    ).toEqual({
+      state: { keep: "live" },
+    });
     expect(JSON.parse(await fsp.readFile(path.join(dir, "state.json"), "utf8"))).toEqual({
       keep: "live",
     });

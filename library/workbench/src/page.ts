@@ -16,6 +16,7 @@
  * - `page.dispose()` disposes the module tree and retires the live `pageId` so a subsequent
  *   `open(dir)` allocates a fresh ID.
  */
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -228,20 +229,28 @@ async function resolvePrecompiledEntry(dir: string, main: string | null): Promis
   return entry;
 }
 
-let importSeq = 0;
+function cloneJsonState(value: unknown): unknown {
+  const serialized = JSON.stringify(value ?? null);
+  if (serialized === undefined) return null;
+  return JSON.parse(serialized) as unknown;
+}
 
 /** Pairs declared manifests with the ESM module's default export `{ modules }` and injects `pageId`. */
 export async function loadWorkbenchDefs(
   manifests: readonly Manifest[],
   entry: string,
   pageId: PageSource,
-  opts: { cacheBust?: string; requireMain?: boolean } = {},
+  opts: { cacheBust?: boolean | string; requireMain?: boolean } = {},
 ): Promise<ModuleDef> {
   const baseHref = pathToFileURL(entry).href;
-  const url =
-    opts.cacheBust !== undefined
-      ? `${baseHref}?rev=${encodeURIComponent(opts.cacheBust)}&s=${++importSeq}`
-      : baseHref;
+  let url = baseHref;
+  if (opts.cacheBust) {
+    const hash = createHash("sha256")
+      .update(await fs.readFile(entry))
+      .digest("hex")
+      .slice(0, 16);
+    url = `${baseHref}?h=${hash}`;
+  }
   const mod = (await import(url)) as {
     default?: { modules?: Record<string, ModuleDef["create"] | { create: ModuleDef["create"] }> };
   };
@@ -377,22 +386,27 @@ export class DirectoryWorkbench implements Workbench {
     const resolved = this.resolveDir(dir);
     const id = path.basename(resolved);
     const table = this.platformTable.table();
-    let stateValue: unknown = await readState(resolved);
+    let stateValue: unknown = cloneJsonState(await readState(resolved));
     let stateQueue: Promise<void> = Promise.resolve();
     const stateCell = {
-      get: () => stateValue,
+      get: () => cloneJsonState(stateValue),
       set: (next: unknown, isDisposed: () => boolean, isActive: () => boolean) => {
         if (isDisposed()) return Promise.reject(new Error("workbench instance disposed"));
         if (!isActive()) {
           return Promise.reject(new Error("workbench cannot persist state before activation"));
         }
+        let snapshot: unknown;
+        try {
+          snapshot = cloneJsonState(next);
+        } catch (err) {
+          return Promise.reject(err);
+        }
         const write = stateQueue
           .catch(() => undefined)
           .then(async () => {
             if (isDisposed()) throw new Error("workbench instance disposed");
-            const normalized = next ?? null;
-            await writeState(resolved, normalized);
-            stateValue = normalized;
+            await writeState(resolved, snapshot);
+            stateValue = snapshot;
           });
         stateQueue = write;
         return write;
@@ -530,7 +544,7 @@ export class DirectoryWorkbench implements Workbench {
     if (isCancelled()) throw new Error("workbench page disposed");
 
     const pageId = getPageId();
-    const root = await loadWorkbenchDefs(manifests, entry, pageId, { cacheBust: folder.revision });
+    const root = await loadWorkbenchDefs(manifests, entry, pageId, { cacheBust: true });
 
     let treeDisposed = false;
     let activated = false;
