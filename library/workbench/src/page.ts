@@ -141,9 +141,9 @@ function createMinimalWorkbenchHost(
   const subscribe: WorkbenchHost["subscribe"] =
     overrides.subscribe === undefined
       ? () => unavailable("subscribe")
-      : (...args) => {
+      : function (this: WorkbenchHost, ...args) {
           if (ctx.isDisposed()) return () => {};
-          const raw = overrides.subscribe!(...args);
+          const raw = overrides.subscribe!.apply(this, args);
           return trackSubscription ? trackSubscription(raw) : raw;
         };
   const guardEffect = <A extends unknown[], R>(
@@ -152,12 +152,12 @@ function createMinimalWorkbenchHost(
     requireActive = false,
   ): ((...args: A) => Promise<R>) => {
     if (fn === undefined) return () => unavailable(name);
-    return (...args: A) => {
+    return function (this: WorkbenchHost, ...args: A) {
       if (ctx.isDisposed()) return Promise.reject(new Error("workbench instance disposed"));
       if (requireActive && !isActive()) {
         return Promise.reject(new Error("workbench cannot persist state before activation"));
       }
-      return fn(...args);
+      return fn.apply(this, args);
     };
   };
   return {
@@ -407,6 +407,7 @@ export class DirectoryWorkbench implements Workbench {
       table,
       stateCell,
       pagePendingBoots,
+      () => this.disposed,
       opts,
     );
     if (this.disposed) {
@@ -452,6 +453,7 @@ export class DirectoryWorkbench implements Workbench {
               latestTable,
               stateCell,
               pagePendingBoots,
+              () => pageDisposed || this.disposed,
               opts,
             );
             if (pageDisposed || this.disposed) {
@@ -517,18 +519,22 @@ export class DirectoryWorkbench implements Workbench {
       set(next: unknown, isDisposed: () => boolean, isActive: () => boolean): Promise<void>;
     },
     pagePendingBoots: Set<() => void>,
+    isCancelled: () => boolean,
     opts: WorkbenchOpenOptions,
   ): Promise<BootedSnapshot> {
+    if (isCancelled()) throw new Error("workbench page disposed");
     const folder = await readFolder(dir, id);
     if (folder === null) throw new WorkbenchNotFound(`no workbench at ${dir}`);
     const { main: mainField, manifests } = await readWorkbenchPackage(dir);
     const entry = await resolvePrecompiledEntry(dir, mainField);
+    if (isCancelled()) throw new Error("workbench page disposed");
 
     const pageId = getPageId();
     const root = await loadWorkbenchDefs(manifests, entry, pageId, { cacheBust: folder.revision });
 
     let treeDisposed = false;
     let activated = false;
+    const isInstanceDisposed = () => treeDisposed || isCancelled();
     const subscriptions = new Set<() => void>();
     const retireSubscriptions = () => {
       for (const unsub of [...subscriptions]) {
@@ -546,7 +552,7 @@ export class DirectoryWorkbench implements Workbench {
       retireSubscriptions();
     };
     const trackSubscription = (raw: () => void): (() => void) => {
-      if (treeDisposed) {
+      if (isInstanceDisposed()) {
         try {
           raw();
         } catch {
@@ -569,15 +575,10 @@ export class DirectoryWorkbench implements Workbench {
       id,
       dir,
       pageId,
-      isDisposed: () => treeDisposed,
+      isDisposed: isInstanceDisposed,
       state: {
         get: () => stateCell.get(),
-        set: (next: unknown) =>
-          stateCell.set(
-            next,
-            () => treeDisposed,
-            () => activated,
-          ),
+        set: (next: unknown) => stateCell.set(next, isInstanceDisposed, () => activated),
       },
       log: (message: string) => this.log.line(`[workbench ${id}] ${message}`),
     };
@@ -587,8 +588,9 @@ export class DirectoryWorkbench implements Workbench {
     let modules: ModuleTree;
     try {
       if (this.disposed) throw new Error("workbench service disposed");
+      if (isInstanceDisposed()) throw new Error("workbench page disposed");
       const hostOverrides = opts.createHost ? await opts.createHost(hostCtx) : undefined;
-      if (treeDisposed) throw new Error("workbench page disposed");
+      if (isInstanceDisposed()) throw new Error("workbench page disposed");
       const host = createMinimalWorkbenchHost(
         hostCtx,
         hostOverrides,

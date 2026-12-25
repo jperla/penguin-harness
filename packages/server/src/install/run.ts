@@ -431,36 +431,50 @@ export async function startManifestInstall(
       await new Promise((r) => setTimeout(r, Math.min(pace * 2, 600)));
     }
 
-    // Promote CorePlatformModule -> full PlatformModule via `reassemble(change)` so any failure
-    // rolls back both `coreOnly` and the onboarding plugin cleanly (keeping the Retry UI alive).
+    // Promote CorePlatformModule -> full PlatformModule via `reassemble(change)` so a failed
+    // boot rolls back both `coreOnly` and the onboarding plugin and waits for the user to Retry.
     const reassemble = reassembleRef.current;
     if (reassemble === null) {
       throw new Error("Harness reassemble handle not available");
     }
-    const prevAppPlugins = hmrHost.resources.claim<AppPluginsRoot>(APP_PLUGINS_DIR_RESOURCE_ID);
-    const ok = await reassemble({
-      write: async () => {
-        if (prevAppPlugins !== undefined) {
-          hmrHost.resources.register(APP_PLUGINS_DIR_RESOURCE_ID, {
-            ...prevAppPlugins,
-            allowCoreBoot: false,
-            coreOnly: false,
-          });
-        }
-        hmrHost.resources.register(HMR_TEST_PLUGINS_RESOURCE_ID, null);
-      },
-      undo: async () => {
-        if (prevAppPlugins !== undefined) {
-          hmrHost.resources.register(APP_PLUGINS_DIR_RESOURCE_ID, prevAppPlugins);
-        }
-        hmrHost.resources.register(HMR_TEST_PLUGINS_RESOURCE_ID, pluginHost);
-      },
-    });
-    if (!ok) {
-      const message = "Harness failed to promote to full PlatformModule";
-      status = { ...status, phase: "error", error: message };
-      throw new Error(message);
+    while (!closed) {
+      const prevAppPlugins = hmrHost.resources.claim<AppPluginsRoot>(APP_PLUGINS_DIR_RESOURCE_ID);
+      const ok = await reassemble({
+        write: async () => {
+          if (prevAppPlugins !== undefined) {
+            hmrHost.resources.register(APP_PLUGINS_DIR_RESOURCE_ID, {
+              ...prevAppPlugins,
+              allowCoreBoot: false,
+              coreOnly: false,
+            });
+          }
+          hmrHost.resources.register(HMR_TEST_PLUGINS_RESOURCE_ID, null);
+        },
+        undo: async () => {
+          if (prevAppPlugins !== undefined) {
+            hmrHost.resources.register(APP_PLUGINS_DIR_RESOURCE_ID, prevAppPlugins);
+          }
+          hmrHost.resources.register(HMR_TEST_PLUGINS_RESOURCE_ID, pluginHost);
+        },
+      });
+      if (ok) break;
+      status = {
+        ...status,
+        phase: "error",
+        error: "Harness failed to promote to full PlatformModule",
+      };
+      await new Promise<void>((resolve) => {
+        retryWake = resolve;
+      });
+      if (closed) return;
+      status = {
+        ...status,
+        phase: "booting",
+        name: "Starting PenguinHarness…",
+        error: undefined,
+      };
     }
+    if (closed) return;
     status = {
       ...status,
       phase: "ready",

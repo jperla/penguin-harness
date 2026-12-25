@@ -643,9 +643,15 @@ async function createInner(
     }
     for (const entry of loadedApp.loaded) {
       if (entry.replaces.length > 0) {
-        throw new Error(
-          `App plugin '${entry.specifier}' must provide modules directly, not replacements`,
+        if (!coreOnly) {
+          throw new Error(
+            `App plugin '${entry.specifier}' must provide modules directly, not replacements`,
+          );
+        }
+        console.warn(
+          `[platform] core-only boot skipped app plugin '${entry.specifier}' declaring replacements`,
         );
+        continue;
       }
       appHost.use(entry);
     }
