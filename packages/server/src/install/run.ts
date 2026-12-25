@@ -12,19 +12,27 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { serve } from "@hono/node-server";
+import { Hono } from "hono";
 import type http from "node:http";
 import type { AddressInfo } from "node:net";
+import { parseManifest, type ModuleDef } from "@prismshadow/penguin-core/kernel";
 import { HmrHost } from "@prismshadow/penguin-hmr";
 import type { Auth } from "@prismshadow/penguin-library-auth";
 import { originRule } from "@prismshadow/penguin-library-http/public-origin";
 import { PluginHost, type LoadedPlugin } from "@prismshadow/penguin-library-plugin/host";
 import { attachTerminalWebSocket } from "@prismshadow/penguin-library-terminal/ws";
+import type { Workbench } from "@prismshadow/penguin-library-workbench/page";
+import {
+  createWorkbenchPageRouters,
+  workbenchUiEntryPath,
+} from "@prismshadow/penguin-library-workbench/page-http";
 import { bootAppDeps, createApp } from "../app.js";
 import { resolveServerConfig } from "../config.js";
 import { HMR_TEST_PLUGINS_RESOURCE_ID } from "../hmr/capabilities.js";
 import { liveNode } from "../hmr/live-node.js";
 import {
   APP_PLUGINS_DIR,
+  CORE_BOOT_APP_PLUGINS,
   packagedPlatform,
   PlatformIface,
   platformImpl,
@@ -34,7 +42,8 @@ import { attachUpgradeSeam, platformUpgradeDeps } from "../hmr/upgrade-seam.js";
 import { fetchAndExtractPackage } from "./fetch.js";
 import { parseReleaseManifest, type ReleaseManifest, type ReleasePackage } from "./manifest.js";
 
-const CORE_DB_PKG = "@prismshadow/penguin-library-db";
+const CORE_BOOTSTRAP_SET = new Set<string>(CORE_BOOT_APP_PLUGINS);
+export const ONBOARDING_WORKBENCH_PREFIX = "/api/workbenches/onboarding";
 
 export interface OnboardingStatus {
   phase: "installing" | "error" | "booting" | "ready";
@@ -56,8 +65,8 @@ export interface ManifestInstallOptions {
   registry: string;
   homeDir: string;
   installDir: string;
-  /** Standard plugin factory (e.g. `createOnboardingRuntimePlugin` from `@penguinharness/onboarding`). */
-  createOnboardingPlugin: (controller: OnboardingController) => LoadedPlugin;
+  /** Path to the precompiled onboarding workbench directory (e.g. `plugins/onboarding/workbenches/onboarding`). */
+  onboardingWorkbenchDir: string;
   host?: string;
   port?: number;
   fetchImpl?: typeof fetch;
@@ -97,6 +106,69 @@ async function ensureAppPluginsManifest(
   );
 }
 
+function mountOnboardingWorkbenchPlugin(
+  workbenchDir: string,
+  controller: OnboardingController,
+): LoadedPlugin {
+  const uiPrefix = `${ONBOARDING_WORKBENCH_PREFIX}/ui`;
+  const apiPrefix = `${ONBOARDING_WORKBENCH_PREFIX}/api`;
+  const mod: ModuleDef = {
+    manifest: parseManifest({
+      name: "OnboardingWorkbenchRoutes",
+      requires: { workbench: { iface: "penguin#Workbench" } },
+      provides: {},
+      contributes: {
+        "HttpModule.routes": [
+          { id: "OnboardingWorkbenchRoutes.ui", prefix: uiPrefix, auth: "none", order: 50 },
+          { id: "OnboardingWorkbenchRoutes.api", prefix: apiPrefix, auth: "user", order: 50 },
+          { id: "OnboardingWorkbenchRoutes.entry", prefix: "/", auth: "none", order: 950 },
+        ],
+      },
+      children: [],
+    }),
+    async create(ctx) {
+      const workbench = ctx.use.workbench as Workbench;
+      const page = await workbench.open(workbenchDir, {
+        createHost: () => ({
+          getState: () => controller.getStatus(),
+          async setState(next) {
+            if ((next as { action?: unknown } | null)?.action === "retry") {
+              await controller.requestRetry();
+            }
+          },
+        }),
+      });
+      ctx.effect(() => page.dispose());
+      const uiEntryRel = workbenchUiEntryPath(page);
+      if (uiEntryRel === null) {
+        page.dispose();
+        throw new Error(`Onboarding workbench at ${page.dir} declares no iframe sessionTab UI entry`);
+      }
+      const { ui, api } = createWorkbenchPageRouters(page, { uiPrefix, apiPrefix });
+      const entry = new Hono();
+      entry.get("/", () =>
+        new Response(null, {
+          status: 302,
+          headers: {
+            location: `${ONBOARDING_WORKBENCH_PREFIX}/${uiEntryRel}`,
+            "cache-control": "no-store",
+            "x-penguin-page-id": page.pageId,
+          },
+        }),
+      );
+      return {
+        api: {},
+        bind: {
+          "OnboardingWorkbenchRoutes.ui": ui,
+          "OnboardingWorkbenchRoutes.api": api,
+          "OnboardingWorkbenchRoutes.entry": entry,
+        },
+      };
+    },
+  };
+  return { specifier: "@penguinharness/onboarding", modules: [mod], replaces: [] };
+}
+
 export async function startManifestInstall(
   opts: ManifestInstallOptions,
 ): Promise<LiveManifestInstall> {
@@ -109,31 +181,34 @@ export async function startManifestInstall(
   const manifestLibraries = manifest.packages.filter((p) => p.role === "library");
   await ensureAppPluginsManifest(appPluginsDir, manifestLibraries);
 
-  // 1. Ensure `@prismshadow/penguin-library-db` is present so real CorePlatformModule can boot.
-  const dbPkg = manifest.packages.find((p) => p.name === CORE_DB_PKG);
-  if (!dbPkg) {
-    throw new Error(`Release manifest must include ${CORE_DB_PKG}`);
-  }
-  const dbDest = appPluginDest(appPluginsDir, dbPkg.name);
-  if (!fs.existsSync(path.join(dbDest, "package.json"))) {
-    await fetchAndExtractPackage(dbPkg, dbDest, {
-      registry: opts.registry,
-      stageDir,
-      ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
-    });
+  // 1. Ensure core bootstrap libraries (`db`, `scope`, `workbench`) are present so real
+  //    `CorePlatformModule` boots with `Db`, `ScopeIds`, and `Workbench` for onboarding.
+  for (const coreName of CORE_BOOT_APP_PLUGINS) {
+    const corePkg = manifest.packages.find((p) => p.name === coreName);
+    if (!corePkg) {
+      throw new Error(`Release manifest must include ${coreName}`);
+    }
+    const coreDest = appPluginDest(appPluginsDir, corePkg.name);
+    if (!fs.existsSync(path.join(coreDest, "package.json"))) {
+      await fetchAndExtractPackage(corePkg, coreDest, {
+        registry: opts.registry,
+        stageDir,
+        ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
+      });
+    }
   }
 
-  // Remaining downloadable packages (libraries besides db + web + optional plugins/assets).
+  // Remaining downloadable packages (libraries besides core bootstrap + web + optional plugins/assets).
   const remaining: ReleasePackage[] = manifest.packages.filter(
     (p) =>
-      p.name !== CORE_DB_PKG &&
+      !CORE_BOOTSTRAP_SET.has(p.name) &&
       (p.role === "library" || p.role === "web" || p.role === "plugin" || p.role === "asset"),
   );
 
   let status: OnboardingStatus = {
     phase: "installing",
-    fetched: 1,
-    total: remaining.length + 1,
+    fetched: CORE_BOOT_APP_PLUGINS.length,
+    total: remaining.length + CORE_BOOT_APP_PLUGINS.length,
     name: remaining[0]?.name ?? "",
     registry: opts.registry,
     homePath: opts.homeDir,
@@ -142,18 +217,19 @@ export async function startManifestInstall(
   let closed = false;
 
   const pluginHost = new PluginHost();
-  const onboardingPlugin = opts.createOnboardingPlugin({
-    getStatus: () => ({ ...status }),
-    requestRetry: () => {
-      if (status.phase !== "error" || retryWake === null) return false;
-      const wake = retryWake;
-      retryWake = null;
-      status = { ...status, phase: "installing", error: undefined };
-      wake();
-      return true;
-    },
-  });
-  pluginHost.use(onboardingPlugin);
+  pluginHost.use(
+    mountOnboardingWorkbenchPlugin(opts.onboardingWorkbenchDir, {
+      getStatus: () => ({ ...status }),
+      requestRetry: () => {
+        if (status.phase !== "error" || retryWake === null) return false;
+        const wake = retryWake;
+        retryWake = null;
+        status = { ...status, phase: "installing", error: undefined };
+        wake();
+        return true;
+      },
+    }),
+  );
 
   // 2. Boot REAL PenguinHarness in minimal-core mode (`CorePlatformModule`).
   const reassembleRef: { current: (() => Promise<boolean>) | null } = { current: null };
@@ -237,7 +313,7 @@ export async function startManifestInstall(
         status = {
           ...status,
           phase: "installing",
-          fetched: index + 1,
+          fetched: index + CORE_BOOT_APP_PLUGINS.length,
           name: `${pkg.name}@${pkg.version}`,
           error: undefined,
         };
@@ -285,7 +361,7 @@ export async function startManifestInstall(
       status = {
         ...status,
         phase: "booting",
-        fetched: remaining.length + 1,
+        fetched: remaining.length + CORE_BOOT_APP_PLUGINS.length,
         name: "Starting PenguinHarness…",
         error: undefined,
       };

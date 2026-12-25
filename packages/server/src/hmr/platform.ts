@@ -139,6 +139,14 @@ export type ServerHmrHost = HmrHost<PlatformApi>;
 /** Directory holding shipped app-root plugins (`package.json` + `<pkg>/`, no nested `node_modules`). */
 export const APP_PLUGINS_DIR = "app-plugins";
 
+/** Minimal core app-plugins allowed during `CorePlatformModule` bootstrap (when present on disk). */
+export const CORE_BOOT_APP_PLUGINS = [
+  "@prismshadow/penguin-library-db",
+  "@prismshadow/penguin-library-scope",
+  "@prismshadow/penguin-library-workbench",
+] as const;
+const CORE_BOOT_APP_PLUGIN_SET = new Set<string>(CORE_BOOT_APP_PLUGINS);
+
 /** Single pinned resource: load directory (overridable in tests) and host-expected plugin names. */
 export interface AppPluginsRoot {
   readonly dir: string;
@@ -626,7 +634,7 @@ async function createInner(
         : requiredAppPlugins;
     coreOnly = allowCoreBoot && presentSpecifiers.length < requiredAppPlugins.length;
     const toLoad = coreOnly
-      ? presentSpecifiers.filter((n) => n === "@prismshadow/penguin-library-db")
+      ? presentSpecifiers.filter((n) => CORE_BOOT_APP_PLUGIN_SET.has(n))
       : requiredAppPlugins;
     const loadedApp = await loadPluginSpecifiers(toLoad, appBases, {
       assetsDir,

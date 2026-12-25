@@ -504,9 +504,11 @@
       theme(matchMedia("(prefers-color-scheme: dark)").matches);
 
       // Authenticated by PenguinHarness's own HttpOnly session cookie (minted by
-      // /api/auth/claim before landing here). Once full Harness mounts, /api/onboarding/status
-      // disappears (404) or reports phase "ready", and navigating to "/" opens the signed-in app.
-      const statusURL = "/api/onboarding/";
+      // /api/auth/claim before landing here). Uses the standard workbench relative API path
+      // `../api/` so this workbench runs unmodified under any mount (`<base>/ui/*` + `<base>/api/*`).
+      // Once full Harness mounts, `../api/status` disappears (404) or reports phase "ready",
+      // and navigating to "/" opens the signed-in app.
+      const statusURL = "../api/";
       const getOptions = {
         cache: "no-store",
         credentials: "same-origin",

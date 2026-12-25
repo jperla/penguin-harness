@@ -15,12 +15,10 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
 import { startManifestInstall } from "../src/install/run.js";
 import { packageTarballUrl } from "../src/install/fetch.js";
 import type { ReleaseManifest, ReleasePackage } from "../src/install/manifest.js";
-import { createOnboardingRuntimePlugin } from "../../../plugins/onboarding/src/index.js";
 import { libraryPluginPackages, stageAppPlugins } from "../../../scripts/lib/app-plugins.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../../..");
@@ -144,35 +142,74 @@ describe("clean M3 manifest install on real minimal-core Harness", { timeout: 12
       packages,
     };
 
-    const live = await startManifestInstall({
-      manifest,
-      registry: registryUrl,
-      homeDir: path.join(work, "home"),
-      installDir: path.join(work, "install"),
-      createOnboardingPlugin: (controller) =>
-        createOnboardingRuntimePlugin(controller, () => new Hono() as never),
-    });
+    // Stage a READ-ONLY copy of the real precompiled onboarding workbench so E2E proves
+    // `Workbench.open()` runs with zero TypeScript compiler and zero disk writes into the package.
+    const roOnboardingDir = path.join(work, "ro-onboarding-workbench");
+    await fsp.cp(
+      path.join(REPO_ROOT, "plugins", "onboarding", "workbenches", "onboarding"),
+      roOnboardingDir,
+      { recursive: true },
+    );
+    const chmodTree = async (target: string, dirMode: number, fileMode: number) => {
+      for (const entry of await fsp.readdir(target, { withFileTypes: true })) {
+        const full = path.join(target, entry.name);
+        if (entry.isDirectory()) {
+          await chmodTree(full, dirMode, fileMode);
+          await fsp.chmod(full, dirMode);
+        } else {
+          await fsp.chmod(full, fileMode);
+        }
+      }
+    };
+    await chmodTree(roOnboardingDir, 0o555, 0o444);
+    await fsp.chmod(roOnboardingDir, 0o555);
 
+    let live: Awaited<ReturnType<typeof startManifestInstall>> | undefined;
     try {
+      live = await startManifestInstall({
+        manifest,
+        registry: registryUrl,
+        homeDir: path.join(work, "home"),
+        installDir: path.join(work, "install"),
+        onboardingWorkbenchDir: roOnboardingDir,
+      });
       // 1. Browser opens real /api/auth/claim?token=... -> gets real HttpOnly cookie & 302 /
       const claimRes = await fetch(live.claimUrl, { redirect: "manual" });
       expect(claimRes.status).toBe(302);
       expect(claimRes.headers.get("location")).toBe("/");
       const cookie = cookieFrom(claimRes);
 
-      // 2. Onboarding HTML is served at `/` via PluginHost + HttpModule.routes
-      const pageRes = await fetch(`${live.baseUrl}/`, { headers: { cookie } });
-      expect(pageRes.status).toBe(200);
-      expect(await pageRes.text()).toContain("Penguin Harness");
+      // 2. `/` redirects to the standard workbench mount `/api/workbenches/onboarding/ui/index.html`
+      //    (never a top-level `/api/onboarding/`), and `ui/index.html` uses relative `../api/`.
+      const rootRes = await fetch(`${live.baseUrl}/`, { headers: { cookie }, redirect: "manual" });
+      expect(rootRes.status).toBe(302);
+      const uiLocation = rootRes.headers.get("location");
+      expect(uiLocation).toBe("/api/workbenches/onboarding/ui/index.html");
+      const onboardingPageId = rootRes.headers.get("x-penguin-page-id");
+      expect(onboardingPageId).toMatch(/^page-\d{4}-\d{2}-\d{2}-[1-9A-HJ-NP-Za-km-z]{14}$/);
 
-      // 3. Wait for injected 503 error state, then trigger Retry via authenticated POST /api/onboarding/retry
+      const pageRes = await fetch(`${live.baseUrl}${uiLocation}`, { headers: { cookie } });
+      expect(pageRes.status).toBe(200);
+      expect(pageRes.headers.get("x-penguin-page-id")).toBe(onboardingPageId);
+      const html = await pageRes.text();
+      expect(html).toContain("Penguin Harness");
+      expect(html).toContain('"../api/"');
+      expect(fs.existsSync(path.join(roOnboardingDir, ".harness"))).toBe(false);
+      expect(fs.existsSync(path.join(roOnboardingDir, ".build"))).toBe(false);
+
+      // Unauthenticated call to workbench API is still gated by Harness's real `auth: "user"`.
+      const unauthApi = await fetch(`${live.baseUrl}/api/workbenches/onboarding/api/status`);
+      expect(unauthApi.status).toBe(401);
+
+      // 3. Wait for injected 503 error state, then trigger Retry via authenticated `../api/retry`
       const deadline = Date.now() + 30_000;
       let sawError = false;
       while (Date.now() < deadline) {
-        const sRes = await fetch(`${live.baseUrl}/api/onboarding/status`, {
+        const sRes = await fetch(`${live.baseUrl}/api/workbenches/onboarding/api/status`, {
           headers: { cookie },
         });
         if (sRes.ok) {
+          expect(sRes.headers.get("x-penguin-page-id")).toBe(onboardingPageId);
           const body = (await sRes.json()) as { phase: string; name: string };
           if (body.phase === "error") {
             sawError = true;
@@ -184,7 +221,7 @@ describe("clean M3 manifest install on real minimal-core Harness", { timeout: 12
       }
       expect(sawError).toBe(true);
 
-      const retryRes = await fetch(`${live.baseUrl}/api/onboarding/retry`, {
+      const retryRes = await fetch(`${live.baseUrl}/api/workbenches/onboarding/api/retry`, {
         method: "POST",
         headers: {
           cookie,
@@ -194,6 +231,7 @@ describe("clean M3 manifest install on real minimal-core Harness", { timeout: 12
         body: "{}",
       });
       expect(retryRes.status).toBe(202);
+      expect(retryRes.headers.get("x-penguin-page-id")).toBe(onboardingPageId);
 
       // 4. Wait for full installation & in-place reassemble() promotion
       await live.completed;
@@ -210,17 +248,20 @@ describe("clean M3 manifest install on real minimal-core Harness", { timeout: 12
       const proj = (await projRes.json()) as { projects: { projectId: string }[] };
       expect(proj.projects.some((p) => p.projectId === "default_project")).toBe(true);
 
-      // 7. `/` now serves the installed web dist (no onboarding page left!)
+      // 7. `/` now serves the installed web dist (no onboarding redirect left!)
       const finalHtml = await (await fetch(`${live.baseUrl}/`, { headers: { cookie } })).text();
       expect(finalHtml).toContain("PenguinHarness Live");
 
-      // 8. `/api/onboarding/status` is gone (404)
+      // 8. `/api/workbenches/onboarding/api/status` is gone (404)
       expect(
-        (await fetch(`${live.baseUrl}/api/onboarding/status`, { headers: { cookie } })).status,
+        (await fetch(`${live.baseUrl}/api/workbenches/onboarding/api/status`, { headers: { cookie } }))
+          .status,
       ).toBe(404);
     } finally {
-      await live.close();
+      await live?.close();
       await new Promise<void>((resolve) => registryServer.close(() => resolve()));
+      await fsp.chmod(roOnboardingDir, 0o755).catch(() => {});
+      await chmodTree(roOnboardingDir, 0o755, 0o644).catch(() => {});
       await fsp.rm(work, { recursive: true, force: true }).catch(() => {});
     }
   });

@@ -21,11 +21,33 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { HttpError } from "@prismshadow/penguin-library-http";
-import { blobOid, isGitName, treeId, type SourceFile } from "./repo.js";
+import { isTempName, isWorkbenchId } from "@prismshadow/penguin-library-agent/agent-vocab";
+import { type SourceFile } from "./repo.js";
 import { readPluginIcon } from "@prismshadow/penguin-core";
+import {
+  isSafeRelPath,
+  isSourcePath,
+  readSourceFiles,
+  readState,
+  revisionOfSource,
+  STATE_FILE,
+  TMP_SUFFIX,
+  UI_DIR,
+  walkSourceFiles,
+  writeState,
+} from "./folder-io.js";
 
-export const STATE_FILE = "state.json";
-export const UI_DIR = "ui";
+export {
+  isSafeRelPath,
+  isSourcePath,
+  isTempName,
+  isWorkbenchId,
+  readState,
+  STATE_FILE,
+  TMP_SUFFIX,
+  UI_DIR,
+  writeState,
+};
 /**
  * An empty file that switches workbenches off: in a workbench's folder, that one; beside the
  * folders, all of the Agent's. A dot entry, so it is no part of the source, a version or an
@@ -97,71 +119,6 @@ export interface WorkbenchFolder {
 
 export { workbenchesDir } from "@prismshadow/penguin-core";
 
-export function isSafeRelPath(rel: string): boolean {
-  if (rel === "" || rel.startsWith("/") || rel.includes("\\")) return false;
-  return rel.split("/").every((seg) => seg !== "" && seg !== "." && seg !== "..");
-}
-
-/** A name the folder's source can hold: not the server's (dot entries, staged writes), not installed packages. */
-function isSourceName(name: string): boolean {
-  return name !== "node_modules" && !name.startsWith(".") && !isTempName(name);
-}
-
-/** The workbench's own document at the folder's root, under any case a disk may fold onto it. */
-const isStateName = (name: string): boolean => name.toLowerCase() === STATE_FILE;
-
-/**
- * A path inside the folder that is part of its source, and so what a restore may write: nothing
- * at or under `state.json`, and no name git refuses (no version could hold it).
- */
-export function isSourcePath(rel: string): boolean {
-  const segments = rel.split("/");
-  return (
-    isSafeRelPath(rel) &&
-    !isStateName(segments[0] ?? "") &&
-    segments.every((segment) => isSourceName(segment) && !isGitName(segment))
-  );
-}
-
-/** The folder's source files; a name git refuses goes into `refused` instead. */
-async function walk(dir: string, refused: string[], prefix = ""): Promise<string[]> {
-  let entries: import("node:fs").Dirent[];
-  try {
-    entries = await fs.readdir(dir, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  const out: string[] = [];
-  for (const e of entries) {
-    if (!isSourceName(e.name) || (prefix === "" && isStateName(e.name))) continue;
-    const rel = prefix === "" ? e.name : `${prefix}/${e.name}`;
-    if (isGitName(e.name)) refused.push(rel);
-    else if (e.isDirectory()) out.push(...(await walk(path.join(dir, e.name), refused, rel)));
-    else if (e.isFile()) out.push(rel);
-  }
-  return out.sort();
-}
-
-async function readFiles(dir: string, files: string[]): Promise<SourceFile[]> {
-  const out: SourceFile[] = [];
-  for (const rel of files) {
-    // A file listed a moment ago can be gone by now — an editor's own scratch file, the
-    // Agent deleting one mid-write. That is a folder that has changed, not a broken read:
-    // what is still there is read, and the watcher brings the next one round.
-    try {
-      out.push({ rel, body: await fs.readFile(path.join(dir, rel)) });
-    } catch {
-      continue;
-    }
-  }
-  return out;
-}
-
-/** The git tree id of these files: a revision. */
-function revisionOf(files: readonly SourceFile[]): string {
-  return treeId(files.map((f) => ({ rel: f.rel, oid: blobOid(f.body) })));
-}
-
 /** Reads one workbench folder; null when it is not a workbench (no package.json). */
 export async function readFolder(dir: string, id: string): Promise<WorkbenchFolder | null> {
   let raw: string;
@@ -177,8 +134,8 @@ export async function readFolder(dir: string, id: string): Promise<WorkbenchFold
     // A broken package.json is still a workbench folder: the loader reports the error.
   }
   const refused: string[] = [];
-  const files = await walk(dir, refused);
-  const source = await readFiles(dir, files);
+  const files = await walkSourceFiles(dir, refused);
+  const source = await readSourceFiles(dir, files);
   // The pages' revision is the tree id of `ui/` itself.
   const ui = source
     .filter((f) => f.rel.startsWith(`${UI_DIR}/`))
@@ -188,8 +145,8 @@ export async function readFolder(dir: string, id: string): Promise<WorkbenchFold
     dir,
     files,
     refused: refused.sort(),
-    revision: revisionOf(source),
-    uiRev: ui.length === 0 ? null : revisionOf(ui),
+    revision: revisionOfSource(source),
+    uiRev: ui.length === 0 ? null : revisionOfSource(ui),
     pkg: {
       name: typeof pkg.name === "string" && pkg.name !== "" ? pkg.name : id,
       version: typeof pkg.version === "string" ? pkg.version : null,
@@ -214,8 +171,8 @@ export async function readFolder(dir: string, id: string): Promise<WorkbenchFold
  * the folder's revision (edited since).
  */
 export async function readLoadedSource(folder: WorkbenchFolder): Promise<SourceFile[] | null> {
-  const files = await readFiles(folder.dir, folder.files);
-  return revisionOf(files) === folder.revision ? files : null;
+  const files = await readSourceFiles(folder.dir, folder.files);
+  return revisionOfSource(files) === folder.revision ? files : null;
 }
 
 export async function listFolders(base: string): Promise<WorkbenchFolder[]> {
@@ -234,40 +191,7 @@ export async function listFolders(base: string): Promise<WorkbenchFolder[]> {
   return out;
 }
 
-export async function readState(dir: string): Promise<unknown> {
-  try {
-    return JSON.parse(await fs.readFile(path.join(dir, STATE_FILE), "utf8")) as unknown;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * The suffix every staged write of ours carries. It is what tells the watcher and the
- * revision hash that a file is the server's own scratch and not an edit: a fixed
- * `state.json.tmp` was neither — it reloaded the workbench on every `setState`, and entered
- * the hash it was supposed to be outside of. The random middle keeps two concurrent writes
- * from truncating each other's staging file and renaming a half-written document into place.
- */
-export const TMP_SUFFIX = ".penguin-tmp";
-// The temp-suffix and workbench-id conventions are shared with the agent domain's State paths
-// (its vocabulary module owns the predicates); imported for this module's own checks and
-// re-exported for the workbench store's consumers.
-import { isTempName, isWorkbenchId } from "@prismshadow/penguin-library-agent/agent-vocab";
-export { isTempName, isWorkbenchId };
 const tempPath = (file: string) => `${file}${TMP_SUFFIX}${randomBytes(6).toString("hex")}`;
-
-export async function writeState(dir: string, state: unknown): Promise<void> {
-  const file = path.join(dir, STATE_FILE);
-  const staged = tempPath(file);
-  try {
-    await fs.writeFile(staged, JSON.stringify(state ?? null, null, 2));
-    await fs.rename(staged, file);
-  } catch (err) {
-    await fs.rm(staged, { force: true }).catch(() => undefined);
-    throw err;
-  }
-}
 
 /** What stands where `rel` goes: a file (or link) in place of one of its directories, or a directory in its place. */
 async function blockerOf(dir: string, rel: string): Promise<string | null> {

@@ -1,0 +1,138 @@
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  bootModules,
+  moduleDefOf,
+  wire,
+  type IfaceTable,
+  type ManifestTable,
+  type Resources,
+} from "@prismshadow/penguin-core/kernel";
+import {
+  encodeServerId,
+  generateServerId,
+  SCOPE_SCHEMA_SQL,
+  ScopeIdsRepo,
+  type ScopeIds,
+} from "@prismshadow/penguin-library-scope";
+import workbenchIfaces from "../ifaces.json" with { type: "json" };
+import { Workbench, WorkbenchModule } from "../src/page.js";
+
+const noResources: Resources = { register: () => () => {}, claim: () => undefined };
+
+async function bootWorkbench() {
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(SCOPE_SCHEMA_SQL);
+  const scopeIds: ScopeIds = wire(ScopeIdsRepo, {
+    db: { prepare: sqlite.prepare.bind(sqlite), exec: sqlite.exec.bind(sqlite) },
+    identity: { serverId: encodeServerId(generateServerId()) },
+  });
+  const table = workbenchIfaces as unknown as IfaceTable & { modules: ManifestTable };
+  const tree = await bootModules(moduleDefOf(WorkbenchModule, { manifests: table.modules }), {
+    ifaces: table,
+    resources: noResources,
+    published: {
+      ifaces: {
+        Host: {
+          scopeIds: table.ifaces["penguin#ScopeIds"]!,
+          clock: table.ifaces["penguin#Clock"]!,
+          log: table.ifaces["penguin#Log"]!,
+        },
+      },
+      values: {
+        Host: {
+          scopeIds,
+          clock: { now: () => new Date("2026-12-25T08:00:00.000Z") },
+          log: { line: () => undefined },
+        },
+      },
+    },
+  });
+  return {
+    workbench: tree.api<Workbench>("WorkbenchModule", "Workbench"),
+    reservations: () =>
+      Number((sqlite.prepare("SELECT COUNT(*) AS n FROM scope_id_reservations").get() as { n: number }).n),
+    dispose: () => {
+      tree.dispose();
+      sqlite.close();
+    },
+  };
+}
+
+describe("Workbench directory contract and #2243 pageId lifecycle", () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+  afterEach(async () => {
+    while (cleanups.length > 0) await cleanups.pop()!();
+  });
+
+  it("describes with 0 reservations, opens precompiled ESM, preserves pageId across reload, and retires on dispose", async () => {
+    const rt = await bootWorkbench();
+    cleanups.push(() => rt.dispose());
+
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "penguin-wb-page-"));
+    cleanups.push(() => fsp.rm(dir, { recursive: true, force: true }));
+    await fsp.mkdir(path.join(dir, "dist"), { recursive: true });
+    await fsp.writeFile(
+      path.join(dir, "package.json"),
+      JSON.stringify({
+        name: "headless-app",
+        version: "1.0.0",
+        type: "module",
+        main: "./dist/index.js",
+        penguin: {
+          modules: [
+            {
+              name: "Workbench",
+              requires: { host: { iface: "penguin#WorkbenchHost", from: "Host" } },
+              provides: { main: "penguin#WorkbenchMain" },
+              contributes: {},
+            },
+          ],
+        },
+      }),
+    );
+    const writeVersion = (version: number) =>
+      fsp.writeFile(
+        path.join(dir, "dist", "index.js"),
+        `export default { modules: { Workbench: { create(ctx) { return { api: { main: { async handle() { return { status: 200, body: { version: ${version}, pageId: ctx.pageId, hostPageId: ctx.use.host.pageId } }; } } } }; } } } };\n`,
+      );
+    await writeVersion(1);
+
+    const desc = await rt.workbench.describe(dir);
+    expect(desc.name).toBe("headless-app");
+    expect(rt.reservations()).toBe(0);
+
+    const page = await rt.workbench.open(dir);
+    expect(page.pageId).toMatch(/^page-2026-12-25-[1-9A-HJ-NP-Za-km-z]{14}$/);
+    expect(rt.reservations()).toBe(1);
+    const req = { method: "GET", path: "/", query: {}, headers: {}, body: null };
+    expect((await page.main!.handle(req)).body).toEqual({
+      version: 1,
+      pageId: page.pageId,
+      hostPageId: page.pageId,
+    });
+
+    await writeVersion(2);
+    await page.reload();
+    expect(rt.reservations()).toBe(1);
+    expect((await page.main!.handle(req)).body).toMatchObject({ version: 2, pageId: page.pageId });
+
+    await fsp.writeFile(path.join(dir, "dist", "index.js"), "export default { broken: true };\n");
+    await expect(page.reload()).rejects.toThrow();
+    expect((await page.main!.handle(req)).body).toMatchObject({ version: 2, pageId: page.pageId });
+
+    await writeVersion(3);
+    const firstId = page.pageId;
+    page.dispose();
+    await expect(page.reload()).rejects.toThrow("workbench page disposed");
+
+    const reopened = await rt.workbench.open(dir);
+    expect(reopened.pageId).not.toBe(firstId);
+    expect(rt.reservations()).toBe(2);
+    expect((await reopened.main!.handle(req)).body).toMatchObject({ version: 3, pageId: reopened.pageId });
+    reopened.dispose();
+  });
+});
