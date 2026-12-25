@@ -1,4 +1,6 @@
-import { DbModule } from "@prismshadow/penguin-library-db";
+import { AgentApiSchema } from "@prismshadow/penguin-library-agent-api";
+import { DbModule, type DbModuleOptions } from "@prismshadow/penguin-library-db";
+import { MachineSchema } from "@prismshadow/penguin-library-machine";
 import {
   DataRootModule,
   ScopeNodes,
@@ -7,6 +9,7 @@ import {
   ServerIdentity,
   ServerIdentityModule,
 } from "@prismshadow/penguin-library-scope";
+import { SettingsSchema } from "@prismshadow/penguin-library-setting";
 import { Component, Module, moduleDefOf, Use } from "@prismshadow/penguin-core/kernel";
 import type { ManifestTable, ModuleClass, ModuleDef } from "@prismshadow/penguin-core/kernel";
 import table from "./ifaces.json" with { type: "json" };
@@ -206,11 +209,13 @@ import {
   ProjectEvents,
   ProjectLifecycle,
   Projects,
+  ProjectsSchema,
 } from "@prismshadow/penguin-library-project";
 import {
   ModelOAuth,
   ModelOffPeakSchedules,
   ModelProviderAuthTokens,
+  ModelSchema,
 } from "@prismshadow/penguin-library-model";
 import {
   AgentState,
@@ -219,6 +224,7 @@ import {
   SessionDrivers,
   SessionIndex,
   SessionOrigins,
+  SessionSchema,
 } from "@prismshadow/penguin-library-session";
 import { Workbenches } from "@prismshadow/penguin-library-workbench";
 import { migrateToRsiWorkbench } from "@prismshadow/penguin-library-workbench/rsi-workbench-migration";
@@ -233,11 +239,17 @@ import { ThemeRoutes } from "./http/routes/themes.js";
 import {
   ErrorLog,
   Errors,
+  ObservabilitySchema,
   UsageQueries,
   UsageRecording,
   UsageStore,
 } from "@prismshadow/penguin-library-observability";
-import { TraceIndex, TraceIndexStore, Traces } from "@prismshadow/penguin-library-trace";
+import {
+  TraceIndex,
+  TraceIndexStore,
+  Traces,
+  TraceSchema,
+} from "@prismshadow/penguin-library-trace";
 import {
   AgentConfig,
   AgentLifecycle,
@@ -249,13 +261,14 @@ import type { ProjectDataMigrations } from "@prismshadow/penguin-library-setting
 import {
   Admin,
   Auth,
+  AuthSchema,
   AuthSessions,
   Users,
   BackgroundImageStore,
   UserDraftsStore,
 } from "@prismshadow/penguin-library-auth";
-import { MessagingBindings } from "@prismshadow/penguin-library-messaging";
-import { OrgCache } from "@prismshadow/penguin-library-organization";
+import { MessagingBindings, MessagingSchema } from "@prismshadow/penguin-library-messaging";
+import { OrgCache, OrganizationSchema } from "@prismshadow/penguin-library-organization";
 import { PreviewModule, PreviewTokens } from "./http/routes/preview.js";
 import { Http, HttpModule } from "./http/app.js";
 import { WebModule, WebShell } from "./http/routes/contributions.js";
@@ -369,6 +382,17 @@ export class Startup {
 @Module({
   children: [
     RuntimeConfig,
+    AuthSchema,
+    SettingsSchema,
+    ProjectsSchema,
+    ModelSchema,
+    ObservabilitySchema,
+    TraceSchema,
+    SessionSchema,
+    AgentApiSchema,
+    MessagingSchema,
+    MachineSchema,
+    OrganizationSchema,
     ScopeSchema,
     DbModule,
     DataRootModule,
@@ -766,6 +790,8 @@ export function platformDef(
   },
   /** Nodes the previous App hands over, booted as they are in place of fresh ones (hmr/platform.ts: the Agent state). */
   inherited: ReadonlyMap<ModuleClass, object> = new Map(),
+  /** Options forwarded to `DbModule` (pre-applied schemas to skip and post-schema migration hook). */
+  dbOptions?: DbModuleOptions,
 ): ModuleDef {
   // The plugin library's reader lives in the library package's own copy of core, so the
   // three places its boot named on the server's copy (hmr/platform.ts) are named here on
@@ -783,7 +809,7 @@ export function platformDef(
   });
   const instances = new Map<ModuleClass, object>([
     [RuntimeConfig, new RuntimeConfig(caps)],
-    [DbModule, new DbModule(caps.db)],
+    [DbModule, new DbModule(caps.db, dbOptions)],
     [DataRootModule, new DataRootModule(caps.config.root)],
     [RuntimeChannels, new RuntimeChannels(caps)],
     [RuntimeProxy, new RuntimeProxy(caps)],

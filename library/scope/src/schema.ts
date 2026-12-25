@@ -1,11 +1,6 @@
 /** Scope tables are contributed before Db is published, without depending on Db. */
 import { Bind, Component } from "@prismshadow/penguin-core/kernel";
-import {
-  CreateIndex,
-  CreateTable,
-  SqlStatement,
-  type DbSchema,
-} from "@prismshadow/penguin-library-db";
+import { CreateIndex, CreateTable, type DbSchema } from "@prismshadow/penguin-library-db";
 
 export const SCOPE_SCHEMA: DbSchema = [
   new CreateTable(`
@@ -43,11 +38,6 @@ CREATE TABLE IF NOT EXISTS scope_server_identity (
   created_at TEXT NOT NULL
 ) STRICT;`),
 ];
-
-/** Rendered DDL string for direct SQLite test fixtures that do not boot `DbModule`. */
-export const SCOPE_SCHEMA_SQL: string = SCOPE_SCHEMA.filter((stmt) => stmt instanceof SqlStatement)
-  .map((stmt) => stmt.sql)
-  .join("\n");
 
 @Component({
   contributes: {

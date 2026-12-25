@@ -1,23 +1,14 @@
-/**
- * Typed expand-only schema contributions (`DbModule.schemas` and `applySchemas`).
- *
- * Scenarios:
- * - Given a fresh or pre-existing SQLite connection, when a schema mixes CreateTable,
- *   AddColumn, CreateIndex (on the added column), and DropIndex (for a superseded index) in
- *   arbitrary order, applySchemas runs them in CreateTable -> AddColumn -> CreateIndex ->
- *   DropIndex order and is idempotent on repeated boots.
- * - Given a contribution whose DDL fails mid-way, applySchemas rolls back the entire
- *   declarative savepoint so no earlier table from that batch leaks to disk.
- * - Given ExpandSteps, applySchemas records each in schema_migrations once, skips already-run
- *   names on subsequent boots, tolerates unknown ledger entries left by a newer build after a
- *   hot-swap rollback, and refuses duplicate ExpandStep names before writing anything.
- * - Given a DbModule booted through the kernel, valid typed contributions run before Db is
- *   published (without exposing close), while a malformed contribution fails with TypeError
- *   without executing sibling schemas.
- */
+/** Typed expand-only schema contributions (`DbModule.schemas` and `applySchemas`). */
 import type { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
-import type { ClassCtx } from "@prismshadow/penguin-core/kernel";
+import {
+  bootModules,
+  defineModule,
+  moduleDefOf,
+  parseManifest,
+  type IfaceDecl,
+  type Resources,
+} from "@prismshadow/penguin-core/kernel";
 import {
   AddColumn,
   CreateIndex,
@@ -28,6 +19,7 @@ import {
   SqlStatement,
   applySchemas,
   openBareDatabase,
+  type Db,
   type DbSchema,
 } from "../src/index.js";
 import { appliedMigrations } from "../src/migrations/index.js";
@@ -43,34 +35,22 @@ afterEach(() => {
   while (openDbs.length > 0) openDbs.pop()!.close();
 });
 
-const tableNames = (db: DatabaseSync): string[] =>
+const sqliteNames = (db: DatabaseSync, type: "table" | "index"): string[] =>
   (
     db
       .prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        "SELECT name FROM sqlite_master WHERE type = ? AND name NOT LIKE 'sqlite_%' ORDER BY name",
       )
-      .all() as { name: string }[]
-  ).map((r) => r.name);
-
-const indexNames = (db: DatabaseSync): string[] =>
-  (
-    db
-      .prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%' ORDER BY name",
-      )
-      .all() as { name: string }[]
+      .all(type) as { name: string }[]
   ).map((r) => r.name);
 
 describe("applySchemas", () => {
-  it("stages CreateTable -> AddColumn -> CreateIndex -> DropIndex and stays idempotent on re-run", () => {
+  it("stages CreateTable -> AddColumn -> CreateIndex -> DropIndex -> SqlStatement and stays idempotent", () => {
     const db = openMem();
-    db.exec(`
-      CREATE TABLE items (id TEXT PRIMARY KEY);
-      CREATE INDEX idx_items_old ON items(id);
-    `);
+    db.exec("CREATE TABLE items (id TEXT PRIMARY KEY); CREATE INDEX idx_items_old ON items(id);");
 
     const schema: DbSchema = [
-      // Deliberately declared out of execution order to prove phase staging.
+      // Deliberately out of execution order to prove phase staging.
       new SqlStatement(
         "CREATE VIEW IF NOT EXISTS tagged_items AS SELECT id, tag FROM items WHERE tag IS NOT NULL;",
       ),
@@ -82,16 +62,15 @@ describe("applySchemas", () => {
 
     expect(schema.every((s) => s instanceof SqlStatement)).toBe(true);
     applySchemas(db, [schema]);
-    expect(indexNames(db)).toEqual(["idx_items_tag"]);
+    expect(sqliteNames(db, "index")).toEqual(["idx_items_tag"]);
     db.prepare("INSERT INTO items (id) VALUES (?)").run("a");
     expect(db.prepare("SELECT id, tag FROM tagged_items").all()).toEqual([
       { id: "a", tag: "none" },
     ]);
 
-    // Re-running on a hot reload or restart leaves existing rows and indexes intact.
     applySchemas(db, [schema]);
     expect(db.prepare("SELECT id, tag FROM items").all()).toEqual([{ id: "a", tag: "none" }]);
-    expect(indexNames(db)).toEqual(["idx_items_tag"]);
+    expect(sqliteNames(db, "index")).toEqual(["idx_items_tag"]);
   });
 
   it("rolls back the whole declarative batch if any DDL statement fails", () => {
@@ -100,15 +79,13 @@ describe("applySchemas", () => {
       new CreateTable("CREATE TABLE IF NOT EXISTS alpha (id TEXT PRIMARY KEY);"),
       new CreateTable("CREATE TABLE INVALID SYNTAX ("),
     ];
-
     expect(() => applySchemas(db, [broken])).toThrow();
-    expect(tableNames(db)).toEqual([]);
+    expect(sqliteNames(db, "table")).toEqual([]);
   });
 
   it("runs ExpandSteps once through schema_migrations, tolerates unknown entries, and rejects duplicates", () => {
     const db = openMem();
     let runs = 0;
-
     const v1: DbSchema = [
       new CreateTable("CREATE TABLE IF NOT EXISTS counters (id TEXT PRIMARY KEY, n INTEGER);"),
       new ExpandStep("demo/2026-12-25-seed", (conn) => {
@@ -122,14 +99,13 @@ describe("applySchemas", () => {
     expect(runs).toBe(1);
     expect(appliedMigrations(db)).toEqual(["demo/2026-12-25-seed"]);
 
-    // Simulate a newer version that ran a step, followed by hot-swap rollback to v1.
+    // Hot-swap rollback tolerates ledger entries written by a newer build.
     db.prepare("INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)").run(
       "demo/2026-12-26-future",
       "2026-12-26T00:00:00.000Z",
     );
     expect(() => applySchemas(db, [v1])).not.toThrow();
 
-    // Duplicate ExpandStep names across contributions fail before executing any DDL.
     const dupDb = openMem();
     expect(() =>
       applySchemas(dupDb, [
@@ -140,39 +116,103 @@ describe("applySchemas", () => {
         [new ExpandStep("dup/step", () => {})],
       ]),
     ).toThrow(/duplicate ExpandStep 'dup\/step'/);
-    expect(tableNames(dupDb)).toEqual([]);
+    expect(sqliteNames(dupDb, "table")).toEqual([]);
   });
 });
 
-describe("DbModule", () => {
-  const ctxWith = (schemas: Array<{ id: string; code: unknown }>): ClassCtx =>
-    ({
-      contributions: { schemas },
-    }) as unknown as ClassCtx;
+describe("DbModule kernel boot", () => {
+  const resources: Resources = { register: () => () => {}, claim: () => undefined };
+  const ifaces: Record<string, IfaceDecl> = {
+    "penguin#Db": {
+      name: "Db",
+      methods: {
+        prepare: { params: [{ data: "string" }], returns: { opaque: "@types/node#StatementSync" } },
+        exec: { params: [{ data: "string" }], returns: { void: true } },
+      },
+      slots: { schemas: { data: {}, code: { opaque: "penguin#DbSchema" } } },
+    },
+  };
+  const dbManifest = parseManifest({
+    name: "DbModule",
+    requires: {},
+    provides: { db: "penguin#Db" },
+    contributes: {},
+    children: [],
+  });
+  const bootTree = (db: DatabaseSync, extras: ReturnType<typeof defineModule>[]) => {
+    const dbDef = moduleDefOf(DbModule, {
+      manifests: { DbModule: dbManifest },
+      instances: new Map([[DbModule, new DbModule(db)]]),
+    });
+    const children = [...extras, dbDef];
+    const root = defineModule(
+      parseManifest({
+        name: "Root",
+        requires: {},
+        provides: {},
+        contributes: {},
+        children: children.map((c) => c.manifest.name),
+      }),
+      { create: () => ({ api: {} }), children },
+    );
+    return bootModules(root, { ifaces, resources });
+  };
+  const schemaContributor = (name: string, id: string, value: unknown) =>
+    defineModule(
+      parseManifest({
+        name,
+        requires: {},
+        provides: {},
+        contributes: { "DbModule.schemas": [{ id }] },
+        children: [],
+      }),
+      { create: () => ({ api: {}, bind: { [id]: value } }) },
+    );
 
-  it("applies contributed DbSchemas before publishing Db and rejects invalid contributions", () => {
+  it("applies contributed schemas before publishing Db (without close) to downstream consumers", async () => {
     const db = openMem();
-    const mod = new DbModule(db);
-    const widgets: DbSchema = [
-      new CreateTable("CREATE TABLE IF NOT EXISTS widgets (id TEXT PRIMARY KEY);"),
-    ];
+    const observed: unknown[] = [];
+    const consumer = defineModule(
+      parseManifest({
+        name: "WidgetsConsumer",
+        requires: { db: { iface: "penguin#Db", from: "DbModule" } },
+        provides: {},
+        contributes: {},
+        children: [],
+      }),
+      {
+        create: ({ use }) => {
+          const handle = use.db as Db;
+          handle.prepare("INSERT INTO widgets (id) VALUES (?)").run("w1");
+          observed.push(handle.prepare("SELECT id FROM widgets").all(), "close" in handle);
+          return { api: {} };
+        },
+      },
+    );
 
-    mod.setup(ctxWith([{ id: "widgets.schema", code: widgets }]));
-    mod.db.prepare("INSERT INTO widgets (id) VALUES (?)").run("w1");
-    expect(mod.db.prepare("SELECT id FROM widgets").all()).toEqual([{ id: "w1" }]);
-    expect("close" in mod.db).toBe(false);
+    const tree = await bootTree(db, [
+      consumer,
+      schemaContributor("WidgetsSchema", "widgets.schema", [
+        new CreateTable("CREATE TABLE IF NOT EXISTS widgets (id TEXT PRIMARY KEY);"),
+      ]),
+    ]);
+    try {
+      expect(observed).toEqual([[{ id: "w1" }], false]);
+    } finally {
+      tree.dispose();
+    }
+  });
 
-    // A malformed contribution fails upfront before any sibling schema runs.
-    const badDb = openMem();
-    const badMod = new DbModule(badDb);
-    expect(() =>
-      badMod.setup(
-        ctxWith([
-          { id: "widgets.schema", code: widgets },
-          { id: "bad.schema", code: "CREATE TABLE raw_string_rejected (id TEXT);" },
+  it("rejects a malformed contribution before any sibling schema runs", async () => {
+    const db = openMem();
+    await expect(
+      bootTree(db, [
+        schemaContributor("WidgetsSchema", "widgets.schema", [
+          new CreateTable("CREATE TABLE IF NOT EXISTS widgets (id TEXT PRIMARY KEY);"),
         ]),
-      ),
-    ).toThrow(TypeError);
-    expect(tableNames(badDb)).toEqual([]);
+        schemaContributor("BadSchema", "bad.schema", "CREATE TABLE raw_string_rejected (id TEXT);"),
+      ]),
+    ).rejects.toThrow(TypeError);
+    expect(sqliteNames(db, "table")).toEqual([]);
   });
 });

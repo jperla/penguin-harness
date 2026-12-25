@@ -58,6 +58,7 @@ import type {
 import type { ErrorRecorder } from "@prismshadow/penguin-library-observability/error-recorder";
 import type { MachinesService } from "../src/machines/service.js";
 import { openDatabase } from "@prismshadow/penguin-library-db";
+import { TRACE_SCHEMA } from "@prismshadow/penguin-library-trace";
 import { TraceIndexRepo } from "@prismshadow/penguin-library-trace/repos/trace-index";
 import { SessionSources } from "@prismshadow/penguin-library-session/runtime/session-sources";
 import { TraceIndexService } from "../src/services/trace-index.js";
@@ -848,7 +849,7 @@ export function makeTraceHarness(
   shardReads: string[];
   close: () => void;
 } {
-  const db = openDatabase(":memory:");
+  const db = openDatabase(":memory:", [TRACE_SCHEMA]);
   const sources = opts.sources ?? new SessionSources();
   const repo = wire(TraceIndexRepo, { db });
   const traceIndex = wire(TraceIndexService, { paths: { root }, repo, sources });

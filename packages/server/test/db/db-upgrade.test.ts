@@ -35,12 +35,15 @@ import { copyFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { openDatabase } from "../src/index.js";
-import { SCHEMA_SQL } from "../src/schema.js";
+import { applySchemas, type SqlStatement } from "@prismshadow/penguin-library-db";
 import { MessagingBindingsRepo } from "@prismshadow/penguin-library-messaging/repos/messaging-bindings";
+import { SESSION_SCHEMA } from "@prismshadow/penguin-library-session";
 import { SessionsRepo } from "@prismshadow/penguin-library-session/repos/sessions";
 import type { SessionRow } from "@prismshadow/penguin-library-session/repos/sessions";
 import { wire } from "@prismshadow/penguin-core/kernel";
+import { ALL_PLATFORM_SCHEMAS, openFullTestDatabase } from "./db-migrations-fixtures.js";
+
+const openDatabase = openFullTestDatabase;
 
 const sqlite = process.getBuiltinModule("node:sqlite");
 
@@ -98,7 +101,7 @@ function seedDatabase(dbPath: string, build: (db: DatabaseSync) => void): void {
  */
 function seedPreLastActiveDb(dbPath: string, seed: (db: DatabaseSync) => void): void {
   seedDatabase(dbPath, (db) => {
-    db.exec(SCHEMA_SQL);
+    applySchemas(db, ALL_PLATFORM_SCHEMAS);
     db.exec("ALTER TABLE sessions DROP COLUMN last_active_at");
     db.exec("DROP INDEX IF EXISTS idx_usage_session_ts");
     db.exec("CREATE INDEX IF NOT EXISTS idx_usage_session ON usage_records(session_id)");
@@ -189,7 +192,7 @@ describe("openDatabase column upgrade", () => {
     // but has no redelivery watermark. Derived from the real SCHEMA_SQL, then the one column
     // this change adds is dropped back off, so the fixture cannot fork from the schema.
     seedDatabase(dbPath, (old) => {
-      old.exec(SCHEMA_SQL);
+      applySchemas(old, ALL_PLATFORM_SCHEMAS);
       old.exec("ALTER TABLE messaging_bindings DROP COLUMN last_inbound_message_id");
       old
         .prepare(
@@ -395,7 +398,7 @@ describe("openDatabase table and index upgrades", () => {
    */
   function seedPreMessagingDb(dbPath: string, seed: (db: DatabaseSync) => void): void {
     seedDatabase(dbPath, (db) => {
-      db.exec(SCHEMA_SQL);
+      applySchemas(db, ALL_PLATFORM_SCHEMAS);
       db.exec("DROP TABLE messaging_bindings");
       seed(db);
     });
@@ -466,7 +469,7 @@ describe("openDatabase table and index upgrades", () => {
     seed: (db: DatabaseSync) => void,
   ): void {
     seedDatabase(dbPath, (db) => {
-      db.exec(SCHEMA_SQL);
+      applySchemas(db, ALL_PLATFORM_SCHEMAS);
       db.exec(`ALTER TABLE messaging_bindings DROP COLUMN ${column}`);
       seed(db);
     });
@@ -619,7 +622,7 @@ describe("openDatabase table and index upgrades", () => {
    */
   function seedUniqueAccountIndexDb(dbPath: string, seed: (db: DatabaseSync) => void): void {
     seedDatabase(dbPath, (db) => {
-      db.exec(SCHEMA_SQL);
+      applySchemas(db, ALL_PLATFORM_SCHEMAS);
       db.exec("DROP INDEX idx_messaging_by_account");
       db.exec(
         "CREATE UNIQUE INDEX idx_messaging_account ON messaging_bindings(channel, account_id)",
@@ -756,12 +759,18 @@ describe("openDatabase tolerates a database from a newer build", () => {
    * imitates. It throws rather than returning the schema unchanged when the anchor moves — a
    * splice that silently stops splicing leaves a test that passes forever and asserts nothing.
    */
-  function schemaWithExtraSessionsColumn(ddl: string): string {
+  function seedWithExtraSessionsColumn(dbPath: string, ddl: string): void {
+    const sessionsCreate = (SESSION_SCHEMA[0] as SqlStatement).sql;
     const anchor = "  last_active_at TEXT,";
-    if (!SCHEMA_SQL.includes(anchor)) {
-      throw new Error(`sessions anchor missing from SCHEMA_SQL: ${anchor}`);
+    if (!sessionsCreate.includes(anchor)) {
+      throw new Error(`sessions anchor missing from SESSION_SCHEMA: ${anchor}`);
     }
-    return SCHEMA_SQL.replace(anchor, `${anchor}\n  ${ddl},`);
+    const expanded = sessionsCreate.replace(anchor, `${anchor}\n  ${ddl},`);
+    seedDatabase(dbPath, (db) => {
+      applySchemas(db, ALL_PLATFORM_SCHEMAS);
+      db.exec("DROP TABLE sessions");
+      db.exec(expanded);
+    });
   }
 
   it("leaves unknown tables, columns and indexes intact across an open", async () => {
@@ -841,9 +850,7 @@ describe("openDatabase tolerates a database from a newer build", () => {
     //    COLUMN, which is what makes every ensureColumn entry safe — but a newer build that
     //    forms the database writes CREATE TABLE, where the shape is perfectly legal.
     const formedByNewer = path.join(dir, "formed-by-newer.db");
-    seedDatabase(formedByNewer, (newer) =>
-      newer.exec(schemaWithExtraSessionsColumn("future_required TEXT NOT NULL")),
-    );
+    seedWithExtraSessionsColumn(formedByNewer, "future_required TEXT NOT NULL");
     const opened = openDatabase(formedByNewer);
     try {
       expect(() =>

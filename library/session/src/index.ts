@@ -66,3 +66,4 @@ export type {
   SessionBackgroundEvent,
   SessionApprovalsEvent,
 } from "./ports.js";
+export { SESSION_SCHEMA, SessionSchema, upgradeSessionsLastActiveAt } from "./schema.js";

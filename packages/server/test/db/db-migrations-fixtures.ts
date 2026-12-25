@@ -4,8 +4,48 @@
  * (each migration's own change).
  */
 import type { DatabaseSync } from "node:sqlite";
-import { MIGRATIONS } from "../src/migrations/index.js";
-import { SCHEMA_SQL } from "../src/schema.js";
+import { AGENT_API_SCHEMA } from "@prismshadow/penguin-library-agent-api";
+import { AUTH_SCHEMA } from "@prismshadow/penguin-library-auth";
+import {
+  applySchemas,
+  openBareDatabase,
+  openDatabase,
+  type DbSchema,
+} from "@prismshadow/penguin-library-db";
+import { MIGRATIONS, migrate } from "@prismshadow/penguin-library-db/migrations";
+import { MACHINE_SCHEMA } from "@prismshadow/penguin-library-machine";
+import { MESSAGING_SCHEMA } from "@prismshadow/penguin-library-messaging";
+import { MODEL_SCHEMA } from "@prismshadow/penguin-library-model";
+import { OBSERVABILITY_SCHEMA } from "@prismshadow/penguin-library-observability";
+import { ORGANIZATION_SCHEMA } from "@prismshadow/penguin-library-organization";
+import { PROJECTS_SCHEMA } from "@prismshadow/penguin-library-project";
+import { SCOPE_SCHEMA } from "@prismshadow/penguin-library-scope";
+import { SESSION_SCHEMA, upgradeSessionsLastActiveAt } from "@prismshadow/penguin-library-session";
+import { SETTINGS_SCHEMA } from "@prismshadow/penguin-library-setting";
+import { TRACE_SCHEMA } from "@prismshadow/penguin-library-trace";
+
+const LEGACY_PLATFORM_SCHEMAS: readonly DbSchema[] = [
+  AUTH_SCHEMA,
+  SETTINGS_SCHEMA,
+  PROJECTS_SCHEMA,
+  MODEL_SCHEMA,
+  OBSERVABILITY_SCHEMA,
+  TRACE_SCHEMA,
+  SESSION_SCHEMA,
+  AGENT_API_SCHEMA,
+  MESSAGING_SCHEMA,
+  MACHINE_SCHEMA,
+  ORGANIZATION_SCHEMA,
+];
+
+export const ALL_PLATFORM_SCHEMAS: readonly DbSchema[] = [...LEGACY_PLATFORM_SCHEMAS, SCOPE_SCHEMA];
+
+export function openFullTestDatabase(dbPath: string): DatabaseSync {
+  const db = openDatabase(dbPath, ALL_PLATFORM_SCHEMAS);
+  upgradeSessionsLastActiveAt(db);
+  migrate(db);
+  return db;
+}
 
 export const sqlite = process.getBuiltinModule("node:sqlite");
 
@@ -110,8 +150,8 @@ export function dropProfileColumns(db: DatabaseSync): void {
 
 /** The current declaration: what a fresh database is created with. */
 export function openFresh(): DatabaseSync {
-  const db = new sqlite.DatabaseSync(":memory:");
-  db.exec(SCHEMA_SQL);
+  const db = openBareDatabase(":memory:");
+  applySchemas(db, LEGACY_PLATFORM_SCHEMAS);
   return db;
 }
 

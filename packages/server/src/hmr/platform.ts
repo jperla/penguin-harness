@@ -136,9 +136,13 @@ import { takePushSlip } from "./push-plugins.js";
 import type { PushSlip } from "./push-plugins.js";
 import type { Errors } from "@prismshadow/penguin-library-observability";
 import type { ServerEvent, UnsatisfiedPlugin } from "../api/types.js";
+import { applySchemas, type DbSchema } from "@prismshadow/penguin-library-db";
 import { migrate } from "@prismshadow/penguin-library-db/migrations";
 import { migrateDataRoot } from "../layout/migrate-data-root.js";
+import { MACHINE_SCHEMA } from "@prismshadow/penguin-library-machine";
 import { MachinesRepo } from "@prismshadow/penguin-library-machine/machine";
+import { upgradeSessionsLastActiveAt } from "@prismshadow/penguin-library-session";
+import { SETTINGS_SCHEMA } from "@prismshadow/penguin-library-setting";
 import type { Auth } from "@prismshadow/penguin-library-auth";
 
 /**
@@ -448,18 +452,6 @@ async function createInner(
     );
   }
   const caps = claim.kind === "claimed" ? claim.caps : null;
-  // A pushed platform carries its own migrations, which is the only way the tables its
-  // business needs can reach a runtime older than they are — that runtime will never grow
-  // them by restarting, because it does not have them. swapPath: this boot can be rolled
-  // back, so contract migrations stay pending for the runtime's next open instead of being
-  // applied here; the boot never fails on them. Before any node is created: every repo below
-  // prepares its statements against this schema.
-  if (caps !== null) {
-    const { deferred } = migrate(caps.db, { swapPath: true });
-    if (deferred.length > 0) {
-      console.log(`[platform] left for the runtime's next restart: ${deferred.join(", ")}`);
-    }
-  }
   // The data root's layout, for the same reason as the tables: this platform reads Projects under
   // `<root>/projects/`, and a runtime from before that layout never moved them there. Before the
   // plugin loader and every node, which read the Projects; a root already migrated (the runtime
@@ -699,6 +691,14 @@ async function createInner(
     // group and the terminal manager are modules wired by their manifests — checked as
     // data before any create() runs, created in dependency order. Sandbox backends the
     // plugin host registered enter the same tree as one contributing module.
+    const isSwap = inherited !== undefined;
+    const afterSchemas = (db: typeof caps.db) => {
+      upgradeSessionsLastActiveAt(db);
+      const { deferred } = migrate(db, { swapPath: isSwap });
+      if (deferred.length > 0) {
+        console.log(`[platform] left for the runtime's next restart: ${deferred.join(", ")}`);
+      }
+    };
     ({ tree, unsatisfied } = await bootKept((kept) =>
       bootModules(
         platformDef(
@@ -710,6 +710,7 @@ async function createInner(
           // The predecessor's state boots in place of a fresh AgentState node: this App's
           // SessionManager is built over it, running Tasks and all.
           takenOver ? new Map([[AgentStateStore, handed.state]]) : new Map(),
+          { skip: preSchemas, afterSchemas },
         ),
         {
           ifaces: plugins.ifaces(appHost.ifaces(ifaceTable as unknown as IfaceTable)),
