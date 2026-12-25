@@ -16,10 +16,9 @@
  * - `page.dispose()` disposes the module tree and retires the live `pageId` so a subsequent
  *   `open(dir)` allocates a fresh ID.
  */
-import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import {
   bootModules,
   Component,
@@ -36,7 +35,7 @@ import {
   type Resources,
 } from "@prismshadow/penguin-core/kernel";
 import type { PageSource } from "@prismshadow/amsp/records";
-import { containedFile } from "@prismshadow/penguin-library-http/contained-file";
+import { containedFile, isSafeRelPath } from "@prismshadow/penguin-library-http/contained-file";
 import type { Clock, Log } from "@prismshadow/penguin-library-http/host-ports";
 import {
   formatLocalCalendarDate,
@@ -45,37 +44,17 @@ import {
 } from "@prismshadow/penguin-library-scope";
 import { WorkbenchNotFound } from "./errors.js";
 import type { WorkbenchHost, WorkbenchMain } from "./mechanism.js";
-import {
-  isSafeRelPath,
-  readFolderSnapshot,
-  readState,
-  writeState,
-} from "./folder-io.js";
+import type { WorkbenchPlatformTable } from "./ports.js";
+import { readFolder, readState, writeState } from "./store.js";
 import { normalizeLegacyWorkbenchManifest } from "./workbench-compat.js";
-import type { WorkbenchTabRenderer } from "./workbench.js";
 
 const HOST_MODULE = "Host";
 const ROOT_MODULE = "Workbench";
 const HOST_IFACE = "penguin#WorkbenchHost";
 const MAIN_IFACE = "penguin#WorkbenchMain";
 const WEB_MODULE = "WebModule";
-const WEB_SLOTS_IFACES = ["penguin#WorkbenchWebSlots", "penguin.server#WebShell"] as const;
+const WEB_IFACE = "penguin.server#WebShell";
 const TABS_SLOT = "sessionTabs";
-
-/** Slot schema published to workbenches under `WebModule.sessionTabs` (self-contained in `library/workbench`). */
-export interface WorkbenchWebSlotsSlots {
-  sessionTabs: {
-    key: string;
-    title: string;
-    titleZh?: string;
-    renderer: WorkbenchTabRenderer;
-    shortName?: string;
-    icon?: { kind: "svg" | "png"; data: string };
-  };
-}
-
-@Interface()
-export abstract class WorkbenchWebSlots {}
 
 /** Static metadata read from `<dir>/package.json` without compiling, booting, or reserving a `pageId`. */
 export interface WorkbenchDescription {
@@ -130,10 +109,8 @@ export interface WorkbenchOpenOptions {
   createHost?: (
     ctx: WorkbenchHostContext,
   ) => Partial<Omit<WorkbenchHost, "pageId">> | Promise<Partial<Omit<WorkbenchHost, "pageId">>>;
-  /** Lazy platform interface table override; defaults to `library/workbench`'s own bundled table. */
-  platformTable?: () => IfaceTable;
   /**
-   * Optional pre-load preparation hook (e.g. `compileSourceWorkbench` for TS source folders).
+   * Optional pre-load preparation hook (e.g. compiling TS source folders).
    * When omitted, `open()` loads precompiled ESM from `package.json#main` directly.
    */
   prepare?: (ctx: {
@@ -296,22 +273,6 @@ const noResources: Resources = {
   claim: () => undefined,
 };
 
-let cachedDefaultTable: IfaceTable | null = null;
-
-function defaultPlatformTable(): IfaceTable {
-  if (cachedDefaultTable !== null) return cachedDefaultTable;
-  const tablePath = fileURLToPath(new URL("../ifaces.json", import.meta.url));
-  const raw = JSON.parse(fsSync.readFileSync(tablePath, "utf8")) as {
-    ifaces?: IfaceTable["ifaces"];
-    types?: IfaceTable["types"];
-  };
-  cachedDefaultTable = {
-    ifaces: raw.ifaces ?? {},
-    types: raw.types ?? {},
-  };
-  return cachedDefaultTable;
-}
-
 function hostDecl(table: IfaceTable): IfaceDecl {
   const decl = table.ifaces[HOST_IFACE];
   if (!decl) {
@@ -321,15 +282,11 @@ function hostDecl(table: IfaceTable): IfaceDecl {
 }
 
 function webSlotsDecl(table: IfaceTable): IfaceDecl {
-  for (const key of WEB_SLOTS_IFACES) {
-    const slot = table.ifaces[key]?.slots[TABS_SLOT];
-    if (slot) {
-      return { name: "WorkbenchWebSlots", methods: {}, slots: { [TABS_SLOT]: slot } };
-    }
+  const slot = table.ifaces[WEB_IFACE]?.slots[TABS_SLOT];
+  if (slot) {
+    return { name: "WebShell", methods: {}, slots: { [TABS_SLOT]: slot } };
   }
-  throw new Error(
-    `platform interface table declares no '${TABS_SLOT}' slot under ${WEB_SLOTS_IFACES.join(" or ")}`,
-  );
+  throw new Error(`platform interface table declares no '${TABS_SLOT}' slot under ${WEB_IFACE}`);
 }
 
 interface BootedSnapshot {
@@ -344,6 +301,7 @@ export class DirectoryWorkbench implements Workbench {
   @Use() private readonly scopeIds!: ScopeIds;
   @Use() private readonly clock!: Clock;
   @Use() private readonly log!: Log;
+  @Use() private readonly platformTable!: WorkbenchPlatformTable;
 
   private resources: ClassCtx["resources"] | null = null;
   private disposed = false;
@@ -361,7 +319,7 @@ export class DirectoryWorkbench implements Workbench {
   async describe(dir: string): Promise<WorkbenchDescription> {
     const resolved = this.resolveDir(dir);
     const id = path.basename(resolved);
-    const folder = await readFolderSnapshot(resolved, id);
+    const folder = await readFolder(resolved, id);
     if (folder === null) throw new WorkbenchNotFound(`no workbench at ${resolved}`);
     const { manifests } = await readPackage(resolved);
     return {
@@ -377,7 +335,7 @@ export class DirectoryWorkbench implements Workbench {
     if (this.disposed) throw new Error("workbench service disposed");
     const resolved = this.resolveDir(dir);
     const id = path.basename(resolved);
-    const table = opts.platformTable?.() ?? defaultPlatformTable();
+    const table = this.platformTable.table();
     let allocatedPageId: PageSource | null = null;
     const initial = await this.bootOnce(
       resolved,
@@ -412,7 +370,7 @@ export class DirectoryWorkbench implements Workbench {
           .catch(() => undefined)
           .then(async () => {
             if (pageDisposed || this.disposed) throw new Error("workbench page disposed");
-            const latestTable = opts.platformTable?.() ?? defaultPlatformTable();
+            const latestTable = this.platformTable.table();
             const booted = await this.bootOnce(resolved, id, () => pageId, latestTable, opts);
             if (pageDisposed || this.disposed) {
               booted.tree.dispose();
@@ -459,7 +417,7 @@ export class DirectoryWorkbench implements Workbench {
     table: IfaceTable,
     opts: WorkbenchOpenOptions,
   ): Promise<BootedSnapshot> {
-    const folder = await readFolderSnapshot(dir, id);
+    const folder = await readFolder(dir, id);
     if (folder === null) throw new WorkbenchNotFound(`no workbench at ${dir}`);
     const { main: mainField, manifests } = await readPackage(dir);
 
@@ -538,7 +496,7 @@ export class DirectoryWorkbench implements Workbench {
 /**
  * Exports the minimal directory-first `Workbench` contract backed by `DirectoryWorkbench`.
  *
- * Requires only `ScopeIds` (`library/scope`), `Clock`, and `Log` (`library/http/host-ports`).
+ * Requires only `ScopeIds` (`library/scope`), `WorkbenchPlatformTable`, `Clock`, and `Log`.
  */
 @Module({
   children: [DirectoryWorkbench],

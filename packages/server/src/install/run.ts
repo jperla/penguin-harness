@@ -23,16 +23,15 @@ import { PluginHost, type LoadedPlugin } from "@prismshadow/penguin-library-plug
 import { attachTerminalWebSocket } from "@prismshadow/penguin-library-terminal/ws";
 import type { Workbench } from "@prismshadow/penguin-library-workbench/page";
 import {
-  createWorkbenchPageRouters,
+  workbenchPageRoutes,
   workbenchUiEntryPath,
-} from "@prismshadow/penguin-library-workbench/page-http";
+} from "@prismshadow/penguin-library-workbench/routes";
 import { bootAppDeps, createApp } from "../app.js";
 import { resolveServerConfig } from "../config.js";
 import { HMR_TEST_PLUGINS_RESOURCE_ID } from "../hmr/capabilities.js";
 import { liveNode } from "../hmr/live-node.js";
 import {
   APP_PLUGINS_DIR,
-  CORE_BOOT_APP_PLUGINS,
   packagedPlatform,
   PlatformIface,
   platformImpl,
@@ -42,7 +41,13 @@ import { attachUpgradeSeam, platformUpgradeDeps } from "../hmr/upgrade-seam.js";
 import { fetchAndExtractPackage } from "./fetch.js";
 import { parseReleaseManifest, type ReleaseManifest, type ReleasePackage } from "./manifest.js";
 
-const CORE_BOOTSTRAP_SET = new Set<string>(CORE_BOOT_APP_PLUGINS);
+/** Minimum libraries staged before booting `CorePlatformModule` to serve the onboarding workbench. */
+const ONBOARDING_PREFETCH_PKGS = [
+  "@prismshadow/penguin-library-db",
+  "@prismshadow/penguin-library-scope",
+  "@prismshadow/penguin-library-workbench",
+] as const;
+const ONBOARDING_PREFETCH_SET = new Set<string>(ONBOARDING_PREFETCH_PKGS);
 export const ONBOARDING_WORKBENCH_PREFIX = "/api/workbenches/onboarding";
 
 export interface OnboardingStatus {
@@ -144,7 +149,7 @@ function mountOnboardingWorkbenchPlugin(
         page.dispose();
         throw new Error(`Onboarding workbench at ${page.dir} declares no iframe sessionTab UI entry`);
       }
-      const { ui, api } = createWorkbenchPageRouters(page, { uiPrefix, apiPrefix });
+      const { ui, api } = workbenchPageRoutes(page, { uiPrefix, apiPrefix });
       const entry = new Hono();
       entry.get("/", () =>
         new Response(null, {
@@ -181,9 +186,9 @@ export async function startManifestInstall(
   const manifestLibraries = manifest.packages.filter((p) => p.role === "library");
   await ensureAppPluginsManifest(appPluginsDir, manifestLibraries);
 
-  // 1. Ensure core bootstrap libraries (`db`, `scope`, `workbench`) are present so real
-  //    `CorePlatformModule` boots with `Db`, `ScopeIds`, and `Workbench` for onboarding.
-  for (const coreName of CORE_BOOT_APP_PLUGINS) {
+  // 1. Stage the minimal libraries onboarding requires (`db`, `scope`, `workbench`) before booting
+  //    `CorePlatformModule`; `platform.ts` admits them purely via manifest dependency satisfaction.
+  for (const coreName of ONBOARDING_PREFETCH_PKGS) {
     const corePkg = manifest.packages.find((p) => p.name === coreName);
     if (!corePkg) {
       throw new Error(`Release manifest must include ${coreName}`);
@@ -198,17 +203,17 @@ export async function startManifestInstall(
     }
   }
 
-  // Remaining downloadable packages (libraries besides core bootstrap + web + optional plugins/assets).
+  // Remaining downloadable packages (libraries besides onboarding prefetch + web + optional plugins/assets).
   const remaining: ReleasePackage[] = manifest.packages.filter(
     (p) =>
-      !CORE_BOOTSTRAP_SET.has(p.name) &&
+      !ONBOARDING_PREFETCH_SET.has(p.name) &&
       (p.role === "library" || p.role === "web" || p.role === "plugin" || p.role === "asset"),
   );
 
   let status: OnboardingStatus = {
     phase: "installing",
-    fetched: CORE_BOOT_APP_PLUGINS.length,
-    total: remaining.length + CORE_BOOT_APP_PLUGINS.length,
+    fetched: ONBOARDING_PREFETCH_PKGS.length,
+    total: remaining.length + ONBOARDING_PREFETCH_PKGS.length,
     name: remaining[0]?.name ?? "",
     registry: opts.registry,
     homePath: opts.homeDir,
@@ -313,7 +318,7 @@ export async function startManifestInstall(
         status = {
           ...status,
           phase: "installing",
-          fetched: index + CORE_BOOT_APP_PLUGINS.length,
+          fetched: index + ONBOARDING_PREFETCH_PKGS.length,
           name: `${pkg.name}@${pkg.version}`,
           error: undefined,
         };
@@ -361,7 +366,7 @@ export async function startManifestInstall(
       status = {
         ...status,
         phase: "booting",
-        fetched: remaining.length + CORE_BOOT_APP_PLUGINS.length,
+        fetched: remaining.length + ONBOARDING_PREFETCH_PKGS.length,
         name: "Starting PenguinHarness…",
         error: undefined,
       };

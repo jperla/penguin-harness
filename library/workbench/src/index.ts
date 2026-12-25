@@ -17,7 +17,6 @@ export * from "./workbench.js";
 export { WorkbenchHost, WorkbenchMain, Workbenches } from "./mechanism.js";
 export {
   Workbench,
-  WorkbenchWebSlots,
   type WorkbenchDescription,
   type WorkbenchHostContext,
   type WorkbenchOpenOptions,

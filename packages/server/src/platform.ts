@@ -193,6 +193,7 @@ import {
   SessionOrigins,
 } from "@prismshadow/penguin-library-session/session";
 import { Workbenches } from "@prismshadow/penguin-library-workbench/mechanism";
+import { WorkbenchPlatformTable } from "@prismshadow/penguin-library-workbench/ports";
 import { WorkbenchService } from "@prismshadow/penguin-library-workbench/service";
 import {
   AgentStateHistorySettings,
@@ -290,6 +291,7 @@ export class RuntimeDocsBundleLocator implements DocsBundleLocator {
     ConfigPaths,
     RootDataLayout,
     StartupHooksProvider,
+    WorkbenchPlatformTableProvider,
   ],
   exports: [
     Config,
@@ -308,6 +310,7 @@ export class RuntimeDocsBundleLocator implements DocsBundleLocator {
     Paths,
     DataLayout,
     StartupHooks,
+    WorkbenchPlatformTable,
   ],
 })
 export class RuntimeModule {}
@@ -564,7 +567,7 @@ export class PluginMarketModule {}
 
 /** Agent-owned Workbenches runtime and workbench HTTP routes over the Workbench plugin's AgentStateHistoryModule engines. */
 @Module({
-  children: [WorkbenchPlatformTableProvider, WorkbenchService, WorkbenchRoutes],
+  children: [WorkbenchService, WorkbenchRoutes],
   exports: [Workbenches],
 })
 export class WorkbenchesModule {}

@@ -31,6 +31,17 @@ async function bootWorkbench() {
     identity: { serverId: encodeServerId(generateServerId()) },
   });
   const table = workbenchIfaces as unknown as IfaceTable & { modules: ManifestTable };
+  const hostTable: IfaceTable = {
+    ifaces: {
+      ...table.ifaces,
+      "penguin.server#WebShell": {
+        name: "WebShell",
+        methods: {},
+        slots: { sessionTabs: { data: { key: "string", title: "string" } } },
+      },
+    },
+    types: table.types,
+  };
   const tree = await bootModules(moduleDefOf(WorkbenchModule, { manifests: table.modules }), {
     ifaces: table,
     resources: noResources,
@@ -40,6 +51,7 @@ async function bootWorkbench() {
           scopeIds: table.ifaces["penguin#ScopeIds"]!,
           clock: table.ifaces["penguin#Clock"]!,
           log: table.ifaces["penguin#Log"]!,
+          platformTable: table.ifaces["penguin#WorkbenchPlatformTable"]!,
         },
       },
       values: {
@@ -47,6 +59,7 @@ async function bootWorkbench() {
           scopeIds,
           clock: { now: () => new Date("2026-12-25T08:00:00.000Z") },
           log: { line: () => undefined },
+          platformTable: { table: () => hostTable },
         },
       },
     },

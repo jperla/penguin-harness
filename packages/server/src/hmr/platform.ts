@@ -139,14 +139,6 @@ export type ServerHmrHost = HmrHost<PlatformApi>;
 /** Directory holding shipped app-root plugins (`package.json` + `<pkg>/`, no nested `node_modules`). */
 export const APP_PLUGINS_DIR = "app-plugins";
 
-/** Minimal core app-plugins allowed during `CorePlatformModule` bootstrap (when present on disk). */
-export const CORE_BOOT_APP_PLUGINS = [
-  "@prismshadow/penguin-library-db",
-  "@prismshadow/penguin-library-scope",
-  "@prismshadow/penguin-library-workbench",
-] as const;
-const CORE_BOOT_APP_PLUGIN_SET = new Set<string>(CORE_BOOT_APP_PLUGINS);
-
 /** Single pinned resource: load directory (overridable in tests) and host-expected plugin names. */
 export interface AppPluginsRoot {
   readonly dir: string;
@@ -633,9 +625,7 @@ async function createInner(
           )
         : requiredAppPlugins;
     coreOnly = allowCoreBoot && presentSpecifiers.length < requiredAppPlugins.length;
-    const toLoad = coreOnly
-      ? presentSpecifiers.filter((n) => CORE_BOOT_APP_PLUGIN_SET.has(n))
-      : requiredAppPlugins;
+    const toLoad = coreOnly ? presentSpecifiers : requiredAppPlugins;
     const loadedApp = await loadPluginSpecifiers(toLoad, appBases, {
       assetsDir,
       strict: true,
@@ -675,7 +665,12 @@ async function createInner(
   // cold start, a re-assembly, a restore — goes ahead, since refusing would keep the server
   // down with nobody to answer.
 
-  const loaded = [...plugins.entries().values()];
+  // During `coreOnly` bootstrap, present app-plugins enter `bootWithoutUnsatisfied` alongside
+  // dynamic plugins so modules whose manifest `requires` fit `CorePlatformModule` boot automatically
+  // without hardcoding package names, while full-platform libraries wait for `reassemble()`.
+  const loaded = coreOnly
+    ? [...appHost.entries().values(), ...plugins.entries().values()]
+    : [...plugins.entries().values()];
   const bootKept = async (boot: (kept: PluginSelection) => Promise<ModuleTree>) => {
     try {
       return await bootWithoutUnsatisfied(
@@ -720,7 +715,9 @@ async function createInner(
           caps,
           machineId,
           adoptable,
-          [...applyModuleReplacements(appHost.modules(), kept.replacements), ...kept.modules],
+          coreOnly
+            ? kept.modules
+            : [...applyModuleReplacements(appHost.modules(), kept.replacements), ...kept.modules],
           kept.replacements,
           reassemble,
           // The predecessor's state boots in place of a fresh AgentState node: this App's
