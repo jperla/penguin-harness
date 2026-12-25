@@ -71,6 +71,9 @@ describe("applySchemas", () => {
 
     const schema: DbSchema = [
       // Deliberately declared out of execution order to prove phase staging.
+      new SqlStatement(
+        "CREATE VIEW IF NOT EXISTS tagged_items AS SELECT id, tag FROM items WHERE tag IS NOT NULL;",
+      ),
       new DropIndex("DROP INDEX IF EXISTS idx_items_old;"),
       new CreateIndex("CREATE INDEX IF NOT EXISTS idx_items_tag ON items(tag);"),
       new AddColumn("ALTER TABLE items ADD COLUMN tag TEXT DEFAULT 'none';"),
@@ -81,7 +84,9 @@ describe("applySchemas", () => {
     applySchemas(db, [schema]);
     expect(indexNames(db)).toEqual(["idx_items_tag"]);
     db.prepare("INSERT INTO items (id) VALUES (?)").run("a");
-    expect(db.prepare("SELECT id, tag FROM items").all()).toEqual([{ id: "a", tag: "none" }]);
+    expect(db.prepare("SELECT id, tag FROM tagged_items").all()).toEqual([
+      { id: "a", tag: "none" },
+    ]);
 
     // Re-running on a hot reload or restart leaves existing rows and indexes intact.
     applySchemas(db, [schema]);
