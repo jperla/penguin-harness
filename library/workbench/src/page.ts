@@ -235,6 +235,58 @@ function cloneJsonState(value: unknown): unknown {
   return JSON.parse(serialized) as unknown;
 }
 
+const esmAttemptByHash = new Map<string, number>();
+const verifiedEsmUrls = new Set<string>();
+
+async function hashEntryFile(entry: string): Promise<string> {
+  return createHash("sha256")
+    .update(await fs.readFile(entry))
+    .digest("hex")
+    .slice(0, 16);
+}
+
+async function importWorkbenchEntry(
+  entry: string,
+  cacheBust: boolean | string | undefined,
+): Promise<{
+  default?: { modules?: Record<string, ModuleDef["create"] | { create: ModuleDef["create"] }> };
+}> {
+  const baseHref = pathToFileURL(entry).href;
+  if (!cacheBust) {
+    return (await import(baseHref)) as {
+      default?: { modules?: Record<string, ModuleDef["create"] | { create: ModuleDef["create"] }> };
+    };
+  }
+  for (let tries = 0; tries < 3; tries++) {
+    const beforeHash = await hashEntryFile(entry);
+    const key = `${baseHref}#${beforeHash}`;
+    const attempt = esmAttemptByHash.get(key) ?? 0;
+    const url =
+      attempt === 0 ? `${baseHref}?h=${beforeHash}` : `${baseHref}?h=${beforeHash}&a=${attempt}`;
+    const alreadyVerified = verifiedEsmUrls.has(url);
+    try {
+      const mod = (await import(url)) as {
+        default?: {
+          modules?: Record<string, ModuleDef["create"] | { create: ModuleDef["create"] }>;
+        };
+      };
+      if (alreadyVerified) return mod;
+      const afterHash = await hashEntryFile(entry);
+      if (afterHash === beforeHash) {
+        verifiedEsmUrls.add(url);
+        return mod;
+      }
+      // File changed between hashing and import(): retire this cache slot and retry with new bytes.
+      esmAttemptByHash.set(key, Math.max(esmAttemptByHash.get(key) ?? 0, attempt + 1));
+    } catch (err) {
+      // Node caches failed ESM evaluations by URL; advance the slot so a later retry can recover.
+      esmAttemptByHash.set(key, Math.max(esmAttemptByHash.get(key) ?? 0, attempt + 1));
+      throw err;
+    }
+  }
+  throw new Error(`workbench entry changed continuously during import: ${entry}`);
+}
+
 /** Pairs declared manifests with the ESM module's default export `{ modules }` and injects `pageId`. */
 export async function loadWorkbenchDefs(
   manifests: readonly Manifest[],
@@ -242,18 +294,7 @@ export async function loadWorkbenchDefs(
   pageId: PageSource,
   opts: { cacheBust?: boolean | string; requireMain?: boolean } = {},
 ): Promise<ModuleDef> {
-  const baseHref = pathToFileURL(entry).href;
-  let url = baseHref;
-  if (opts.cacheBust) {
-    const hash = createHash("sha256")
-      .update(await fs.readFile(entry))
-      .digest("hex")
-      .slice(0, 16);
-    url = `${baseHref}?h=${hash}`;
-  }
-  const mod = (await import(url)) as {
-    default?: { modules?: Record<string, ModuleDef["create"] | { create: ModuleDef["create"] }> };
-  };
+  const mod = await importWorkbenchEntry(entry, opts.cacheBust);
   const code = mod.default?.modules;
   if (code === null || typeof code !== "object") {
     throw new Error("the default export must be { modules: { <name>: { create } } }");

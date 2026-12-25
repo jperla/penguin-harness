@@ -405,6 +405,7 @@ export async function startManifestInstall(
         }
         index += 1;
       } catch (err) {
+        if (closed) return;
         const message = err instanceof Error ? err.message : String(err);
         status = {
           ...status,
