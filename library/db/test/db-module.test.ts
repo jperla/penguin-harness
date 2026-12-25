@@ -2,6 +2,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  ModuleBootError,
   bootModules,
   defineModule,
   moduleDefOf,
@@ -20,6 +21,7 @@ import {
   applySchemas,
   openBareDatabase,
   type Db,
+  type DbModuleOptions,
   type DbSchema,
 } from "../src/index.js";
 import { appliedMigrations } from "../src/migrations/index.js";
@@ -117,6 +119,14 @@ describe("applySchemas", () => {
       ]),
     ).toThrow(/duplicate ExpandStep 'dup\/step'/);
     expect(sqliteNames(dupDb, "table")).toEqual([]);
+
+    const asyncDb = openMem();
+    expect(() =>
+      applySchemas(asyncDb, [
+        [new ExpandStep("async/step", (async () => {}) as unknown as () => void)],
+      ]),
+    ).toThrow(/must be synchronous/);
+    expect(appliedMigrations(asyncDb)).toEqual([]);
   });
 });
 
@@ -139,10 +149,14 @@ describe("DbModule kernel boot", () => {
     contributes: {},
     children: [],
   });
-  const bootTree = (db: DatabaseSync, extras: ReturnType<typeof defineModule>[]) => {
+  const bootTree = (
+    db: DatabaseSync,
+    extras: ReturnType<typeof defineModule>[],
+    options?: DbModuleOptions,
+  ) => {
     const dbDef = moduleDefOf(DbModule, {
       manifests: { DbModule: dbManifest },
-      instances: new Map([[DbModule, new DbModule(db)]]),
+      instances: new Map([[DbModule, new DbModule(db, options)]]),
     });
     const children = [...extras, dbDef];
     const root = defineModule(
@@ -214,5 +228,45 @@ describe("DbModule kernel boot", () => {
       ]),
     ).rejects.toThrow(TypeError);
     expect(sqliteNames(db, "table")).toEqual([]);
+  });
+
+  it("runs afterBuiltinSchemas before plugin schemas and attributes malformed plugin schemas to their owner", async () => {
+    const db = openMem();
+    const tree = await bootTree(
+      db,
+      [
+        schemaContributor("BuiltinSchema", "builtin.schema", [
+          new CreateTable("CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY);"),
+        ]),
+        schemaContributor("PluginSchema", "plugin.schema", [
+          new CreateIndex("CREATE INDEX IF NOT EXISTS idx_events_tag ON events(tag);"),
+        ]),
+      ],
+      {
+        pluginSchemaOwners: new Map([["plugin.schema", "PluginSchema"]]),
+        afterBuiltinSchemas: (conn) => conn.exec("ALTER TABLE events ADD COLUMN tag TEXT;"),
+      },
+    );
+    try {
+      expect(sqliteNames(db, "index")).toEqual(["idx_events_tag"]);
+    } finally {
+      tree.dispose();
+    }
+
+    const badDb = openMem();
+    await expect(
+      bootTree(
+        badDb,
+        [schemaContributor("LegacyPlugin", "legacy.schema", "CREATE TABLE old_plugin (id TEXT);")],
+        { pluginSchemaOwners: new Map([["legacy.schema", "LegacyPlugin"]]) },
+      ),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ModuleBootError &&
+        err.problems.length === 1 &&
+        err.problems[0]?.path === "/LegacyPlugin" &&
+        err.problems[0]?.kind === "mismatch",
+    );
+    expect(sqliteNames(badDb, "table")).toEqual([]);
   });
 });

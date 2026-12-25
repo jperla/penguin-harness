@@ -994,6 +994,21 @@ describe("a database from before platform off-peak schedules: 2026-12-14-model-o
   });
 });
 
+describe("sessions table from before sandbox snapshots: 2026-09-22-sessions-sandbox", () => {
+  it("adds sessions.sandbox on the swap path, so a pushed platform can write it", () => {
+    const db = openFresh();
+    try {
+      db.exec("ALTER TABLE sessions DROP COLUMN sandbox");
+      stampThrough(db, "2026-09-21-model-provider-auth-tokens");
+      const r = migrate(db, { swapPath: true });
+      expect(r.applied).toContain("2026-09-22-sessions-sandbox");
+      expect(columns(db, "sessions")).toContain("sandbox");
+    } finally {
+      db.close();
+    }
+  });
+});
+
 describe("numbered roots other lines stamped: adopted whole", () => {
   it("a root the chain stamped 16 before its restack gets both model tables back, on the swap path", () => {
     const db = openFresh();

@@ -104,7 +104,17 @@ export function applySchemas(db: DatabaseSync, schemas: readonly DbSchema[]): vo
         steps.push({
           name: step.name,
           swapSafe: true,
-          up: step.up,
+          up: (conn) => {
+            const result: unknown = step.up(conn);
+            if (
+              result !== null &&
+              (typeof result === "object" || typeof result === "function") &&
+              "then" in result &&
+              typeof (result as PromiseLike<unknown>).then === "function"
+            ) {
+              throw new TypeError(`ExpandStep '${step.name}' must be synchronous`);
+            }
+          },
           down: null,
         });
         continue;
