@@ -706,15 +706,16 @@ async function createInner(
         if (def.children !== undefined) collectModuleNames(def.children, into);
       }
     };
-    const collectModuleOwners = (
-      defs: Iterable<ModuleDef>,
+    const collectActiveOwners = (
+      def: ModuleDef,
+      roots: ReadonlySet<ModuleDef>,
       into: Map<string, string>,
       rootName?: string,
     ): void => {
-      for (const def of defs) {
-        const owner = rootName ?? def.manifest.name;
-        into.set(def.manifest.name, owner);
-        if (def.children !== undefined) collectModuleOwners(def.children, into, owner);
+      const owner = rootName ?? (roots.has(def) ? def.manifest.name : undefined);
+      if (owner !== undefined) into.set(def.manifest.name, owner);
+      for (const child of def.children ?? []) {
+        collectActiveOwners(child, roots, into, owner);
       }
     };
     ({ tree, unsatisfied } = await bootKept((kept) => {
@@ -726,29 +727,27 @@ async function createInner(
       // migrations; replacements filling built-in slots stay in the built-in phase.
       const pluginModules = new Set<string>();
       collectModuleNames(pluginModuleDefs, pluginModules);
-      // Error attribution maps every optional plugin module/replacement (and its children) to
-      // its top-level module name so `pluginsBehind` can leave out the whole plugin on mismatch.
+      // Error attribution is derived from the assembled tree by ModuleDef identity so an unused
+      // replacement can never shadow an active plugin module's owner.
       const pluginErrorOwners = new Map<string, string>();
-      collectModuleOwners(kept.modules, pluginErrorOwners);
-      collectModuleOwners(kept.replacements.values(), pluginErrorOwners);
-      return bootModules(
-        platformDef(
-          caps,
-          adoptable,
-          pluginModuleDefs,
-          kept.replacements,
-          reassemble,
-          // The predecessor's state boots in place of a fresh AgentState node: this App's
-          // SessionManager is built over it, running Tasks and all.
-          takenOver ? new Map([[AgentStateStore, handed.state]]) : new Map(),
-          { skip: preSchemas, pluginModules, pluginErrorOwners, afterBuiltinSchemas },
-        ),
-        {
-          ifaces: plugins.ifaces(appHost.ifaces(ifaceTable as unknown as IfaceTable)),
-          resources: ctx.resources,
-          parked: parkedModules(context),
-        },
+      const root = platformDef(
+        caps,
+        adoptable,
+        pluginModuleDefs,
+        kept.replacements,
+        reassemble,
+        // The predecessor's state boots in place of a fresh AgentState node: this App's
+        // SessionManager is built over it, running Tasks and all.
+        takenOver ? new Map([[AgentStateStore, handed.state]]) : new Map(),
+        { skip: preSchemas, pluginModules, pluginErrorOwners, afterBuiltinSchemas },
       );
+      const optionalRoots = new Set<ModuleDef>([...kept.modules, ...kept.replacements.values()]);
+      collectActiveOwners(root, optionalRoots, pluginErrorOwners);
+      return bootModules(root, {
+        ifaces: plugins.ifaces(appHost.ifaces(ifaceTable as unknown as IfaceTable)),
+        resources: ctx.resources,
+        parked: parkedModules(context),
+      });
     }));
     business = tree;
     terminals = tree.api<TerminalManager>("TerminalModule", "terminals");

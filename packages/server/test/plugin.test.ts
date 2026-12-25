@@ -12,6 +12,7 @@ import {
   PLUGINS_RESOURCE_ID,
   pluginHostFrom,
 } from "@prismshadow/penguin-library-plugin/host";
+import { CreateTable } from "@prismshadow/penguin-library-db";
 import { SESSION_SCHEMA } from "@prismshadow/penguin-library-session";
 import { PENGUIN_FAMILY, HMR_INTERFACES_RESOURCE_ID } from "../src/hmr/capabilities.js";
 import { packagedPlatform } from "../src/hmr/platform.js";
@@ -182,7 +183,17 @@ describe("plugin modules on the real platform", () => {
         contributes: { "DbModule.schemas": [{ id: "session.schema" }] },
         children: [],
       }),
-      create: () => ({ api: { SessionSchema: {} }, bind: { "session.schema": SESSION_SCHEMA } }),
+      create: () => ({
+        api: { SessionSchema: {} },
+        bind: {
+          "session.schema": [
+            ...SESSION_SCHEMA,
+            new CreateTable(
+              "CREATE TABLE IF NOT EXISTS session_override_probe (id TEXT PRIMARY KEY);",
+            ),
+          ],
+        },
+      }),
     };
     const testPlugins = new PluginHost();
     testPlugins.use({ specifier: "@acme/legacy-nested", modules: [parent], replaces: [] });
@@ -199,6 +210,13 @@ describe("plugin modules on the real platform", () => {
           .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sessions'")
           .get(),
       ).toEqual({ name: "sessions" });
+      expect(
+        t.deps.db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_override_probe'",
+          )
+          .get(),
+      ).toEqual({ name: "session_override_probe" });
       expect(
         t.deps.db
           .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'legacy_raw'")

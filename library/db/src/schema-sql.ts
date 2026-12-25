@@ -115,8 +115,8 @@ export function applySchemas(db: DatabaseSync, schemas: readonly DbSchema[]): vo
               "then" in result &&
               typeof (result as PromiseLike<unknown>).then === "function"
             ) {
-              // Suppress unhandled rejection if the returned promise later rejects.
-              void Promise.resolve(result).catch(() => {});
+              // Suppress unhandled rejection on real Promises without invoking a lazy thenable.
+              if (result instanceof Promise) result.catch(() => {});
               throw new TypeError(`ExpandStep '${step.name}' must be synchronous`);
             }
           },
