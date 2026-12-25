@@ -12,7 +12,7 @@ import {
   PLUGINS_RESOURCE_ID,
   pluginHostFrom,
 } from "@prismshadow/penguin-library-plugin/host";
-import { CreateTable } from "@prismshadow/penguin-library-db";
+import { CreateIndex, CreateTable } from "@prismshadow/penguin-library-db";
 import { SESSION_SCHEMA } from "@prismshadow/penguin-library-session";
 import { PENGUIN_FAMILY, HMR_INTERFACES_RESOURCE_ID } from "../src/hmr/capabilities.js";
 import { packagedPlatform } from "../src/hmr/platform.js";
@@ -148,32 +148,25 @@ describe("plugin modules on the real platform", () => {
     inst.dispose();
   });
 
-  it("leaves out a plugin whose nested child binds a legacy raw-SQL string, and keeps replaced built-in schemas in the built-in phase", async () => {
-    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
-    const child: ModuleDef = {
+  it("applies plugin DbModule.schemas replacements and indexes over built-in AddColumn upgrades", async () => {
+    const usageIndexPlugin: ModuleDef = {
       manifest: parseManifest({
-        name: "LegacyNestedChild",
+        name: "UsageModalitiesIndexPlugin",
         requires: {},
         provides: {},
-        contributes: { "DbModule.schemas": [{ id: "legacy.nested.schema" }] },
+        contributes: { "DbModule.schemas": [{ id: "usage.modalities.index" }] },
         children: [],
       }),
       create: () => ({
         api: {},
-        bind: { "legacy.nested.schema": "CREATE TABLE legacy_raw (id TEXT);" },
+        bind: {
+          "usage.modalities.index": [
+            new CreateIndex(
+              "CREATE INDEX IF NOT EXISTS idx_usage_modalities_probe ON usage_records(modalities);",
+            ),
+          ],
+        },
       }),
-    };
-    const parent: ModuleDef = {
-      manifest: parseManifest({
-        name: "LegacyNestedPlugin",
-        requires: {},
-        provides: {},
-        contributes: {},
-        children: ["LegacyNestedChild"],
-      }),
-      children: [child],
-      create: () => ({ api: {} }),
     };
     const sessionReplacement: ModuleDef = {
       manifest: parseManifest({
@@ -196,7 +189,11 @@ describe("plugin modules on the real platform", () => {
       }),
     };
     const testPlugins = new PluginHost();
-    testPlugins.use({ specifier: "@acme/legacy-nested", modules: [parent], replaces: [] });
+    testPlugins.use({
+      specifier: "@acme/usage-modalities-index",
+      modules: [usageIndexPlugin],
+      replaces: [],
+    });
     testPlugins.use({
       specifier: "@acme/session-schema-override",
       modules: [],
@@ -204,7 +201,6 @@ describe("plugin modules on the real platform", () => {
     });
     const t = await createTestApp({ plugins: testPlugins });
     try {
-      expect(errorSpy.mock.calls.some((c) => /@acme\/legacy-nested/.test(String(c[0])))).toBe(true);
       expect(
         t.deps.db
           .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sessions'")
@@ -219,13 +215,13 @@ describe("plugin modules on the real platform", () => {
       ).toEqual({ name: "session_override_probe" });
       expect(
         t.deps.db
-          .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'legacy_raw'")
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_usage_modalities_probe'",
+          )
           .get(),
-      ).toBeUndefined();
+      ).toEqual({ name: "idx_usage_modalities_probe" });
     } finally {
       await t.cleanup();
-      errorSpy.mockRestore();
-      logSpy.mockRestore();
     }
   });
 });

@@ -1,6 +1,7 @@
 /** Usage telemetry and server error capture tables contributed to `DbModule.schemas`. */
 import { Bind, Component } from "@prismshadow/penguin-core/kernel";
 import {
+  AddColumn,
   CreateIndex,
   CreateTable,
   DropIndex,
@@ -27,6 +28,8 @@ CREATE TABLE IF NOT EXISTS usage_records (
   purpose           TEXT,
   modalities        TEXT
 );`),
+  new AddColumn("ALTER TABLE usage_records ADD COLUMN purpose TEXT;"),
+  new AddColumn("ALTER TABLE usage_records ADD COLUMN modalities TEXT;"),
   new CreateIndex(
     `CREATE INDEX IF NOT EXISTS idx_usage_project_date ON usage_records(project_id, date);`,
   ),

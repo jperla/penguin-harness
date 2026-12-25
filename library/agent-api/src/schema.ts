@@ -1,6 +1,11 @@
 /** Per-Agent public API settings and minted API key tables contributed to `DbModule.schemas`. */
 import { Bind, Component } from "@prismshadow/penguin-core/kernel";
-import { CreateIndex, CreateTable, type DbSchema } from "@prismshadow/penguin-library-db";
+import {
+  AddColumn,
+  CreateIndex,
+  CreateTable,
+  type DbSchema,
+} from "@prismshadow/penguin-library-db";
 
 export const AGENT_API_SCHEMA: DbSchema = [
   new CreateTable(`
@@ -18,6 +23,11 @@ CREATE TABLE IF NOT EXISTS agent_api (
   updated_at    TEXT NOT NULL,
   PRIMARY KEY (project_id, agent_id)
 );`),
+  new AddColumn("ALTER TABLE agent_api ADD COLUMN provider TEXT;"),
+  new AddColumn("ALTER TABLE agent_api ADD COLUMN model_id TEXT;"),
+  new AddColumn("ALTER TABLE agent_api ADD COLUMN thinking_level TEXT;"),
+  new AddColumn("ALTER TABLE agent_api ADD COLUMN workspace TEXT;"),
+  new AddColumn("ALTER TABLE agent_api ADD COLUMN max_concurrent_runs INTEGER NOT NULL DEFAULT 4;"),
   new CreateTable(`
 CREATE TABLE IF NOT EXISTS agent_api_keys (
   key_id       TEXT PRIMARY KEY,

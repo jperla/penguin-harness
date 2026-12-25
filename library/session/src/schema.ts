@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   new AddColumn("ALTER TABLE sessions ADD COLUMN fork_count INTEGER NOT NULL DEFAULT 0;"),
   new AddColumn("ALTER TABLE sessions ADD COLUMN thinking_level TEXT;"),
   new AddColumn("ALTER TABLE sessions ADD COLUMN sandbox TEXT;"),
+  new AddColumn("ALTER TABLE sessions ADD COLUMN kept_at TEXT;"),
   new CreateIndex(
     `CREATE INDEX IF NOT EXISTS idx_sessions_agent_created ON sessions(project_id, agent_id, created_at DESC);`,
   ),

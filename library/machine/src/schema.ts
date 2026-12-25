@@ -1,6 +1,11 @@
 /** Machine identity, remote machine registry, and browser extension pairing tables. */
 import { Bind, Component } from "@prismshadow/penguin-core/kernel";
-import { CreateIndex, CreateTable, type DbSchema } from "@prismshadow/penguin-library-db";
+import {
+  AddColumn,
+  CreateIndex,
+  CreateTable,
+  type DbSchema,
+} from "@prismshadow/penguin-library-db";
 
 export const MACHINE_SCHEMA: DbSchema = [
   new CreateTable(`
@@ -19,6 +24,10 @@ CREATE TABLE IF NOT EXISTS machines (
   platform     TEXT,
   adopted_at   TEXT
 );`),
+  new AddColumn("ALTER TABLE machines ADD COLUMN session_pid INTEGER;"),
+  new AddColumn("ALTER TABLE machines ADD COLUMN remote_port INTEGER;"),
+  new AddColumn("ALTER TABLE machines ADD COLUMN platform TEXT;"),
+  new AddColumn("ALTER TABLE machines ADD COLUMN adopted_at TEXT;"),
   new CreateTable(`
 CREATE TABLE IF NOT EXISTS machine_project (
   project_id TEXT PRIMARY KEY REFERENCES projects(project_id) ON DELETE CASCADE,

@@ -136,15 +136,10 @@ import { takePushSlip } from "./push-plugins.js";
 import type { PushSlip } from "./push-plugins.js";
 import type { Errors } from "@prismshadow/penguin-library-observability";
 import type { ServerEvent, UnsatisfiedPlugin } from "../api/types.js";
-import { applySchemas, type DbSchema } from "@prismshadow/penguin-library-db";
 import { migrate } from "@prismshadow/penguin-library-db/migrations";
 import { migrateDataRoot } from "../layout/migrate-data-root.js";
-import { AUTH_SCHEMA, type Auth } from "@prismshadow/penguin-library-auth";
-import { MACHINE_SCHEMA } from "@prismshadow/penguin-library-machine";
+import type { Auth } from "@prismshadow/penguin-library-auth";
 import { MachinesRepo } from "@prismshadow/penguin-library-machine/machine";
-import { PROJECTS_SCHEMA } from "@prismshadow/penguin-library-project";
-import { upgradeSessionsLastActiveAt } from "@prismshadow/penguin-library-session";
-import { SETTINGS_SCHEMA } from "@prismshadow/penguin-library-setting";
 
 /**
  * This server's hot host: the mechanism (@prismshadow/penguin-hmr) with the api ITS platforms
@@ -693,62 +688,31 @@ async function createInner(
     // data before any create() runs, created in dependency order. Sandbox backends the
     // plugin host registered enter the same tree as one contributing module.
     const isSwap = inherited !== undefined;
-    const afterBuiltinSchemas = (db: typeof caps.db) => {
-      upgradeSessionsLastActiveAt(db);
-      const { deferred } = migrate(db, { swapPath: isSwap });
-      if (deferred.length > 0) {
-        console.log(`[platform] left for the runtime's next restart: ${deferred.join(", ")}`);
-      }
-    };
-    const collectModuleNames = (defs: Iterable<ModuleDef>, into: Set<string>): void => {
-      for (const def of defs) {
-        into.add(def.manifest.name);
-        if (def.children !== undefined) collectModuleNames(def.children, into);
-      }
-    };
-    const collectActiveOwners = (
-      def: ModuleDef,
-      roots: ReadonlySet<ModuleDef>,
-      into: Map<string, string>,
-      rootName?: string,
-    ): void => {
-      const owner = rootName ?? (roots.has(def) ? def.manifest.name : undefined);
-      if (owner !== undefined) into.set(def.manifest.name, owner);
-      for (const child of def.children ?? []) {
-        collectActiveOwners(child, roots, into, owner);
-      }
-    };
-    ({ tree, unsatisfied } = await bootKept((kept) => {
-      const pluginModuleDefs = [
-        ...applyModuleReplacements(appHost.modules(), kept.replacements),
-        ...kept.modules,
-      ];
-      // Added plugin modules (including nested children) run after built-in schemas + legacy
-      // migrations; replacements filling built-in slots stay in the built-in phase.
-      const pluginModules = new Set<string>();
-      collectModuleNames(pluginModuleDefs, pluginModules);
-      // Error attribution is derived from the assembled tree by ModuleDef identity so an unused
-      // replacement can never shadow an active plugin module's owner.
-      const pluginErrorOwners = new Map<string, string>();
-      const root = platformDef(
-        caps,
-        adoptable,
-        pluginModuleDefs,
-        kept.replacements,
-        reassemble,
-        // The predecessor's state boots in place of a fresh AgentState node: this App's
-        // SessionManager is built over it, running Tasks and all.
-        takenOver ? new Map([[AgentStateStore, handed.state]]) : new Map(),
-        { skip: preSchemas, pluginModules, pluginErrorOwners, afterBuiltinSchemas },
-      );
-      const optionalRoots = new Set<ModuleDef>([...kept.modules, ...kept.replacements.values()]);
-      collectActiveOwners(root, optionalRoots, pluginErrorOwners);
-      return bootModules(root, {
-        ifaces: plugins.ifaces(appHost.ifaces(ifaceTable as unknown as IfaceTable)),
-        resources: ctx.resources,
-        parked: parkedModules(context),
-      });
-    }));
+    ({ tree, unsatisfied } = await bootKept((kept) =>
+      bootModules(
+        platformDef(
+          caps,
+          adoptable,
+          [...applyModuleReplacements(appHost.modules(), kept.replacements), ...kept.modules],
+          kept.replacements,
+          reassemble,
+          // The predecessor's state boots in place of a fresh AgentState node: this App's
+          // SessionManager is built over it, running Tasks and all.
+          takenOver ? new Map([[AgentStateStore, handed.state]]) : new Map(),
+        ),
+        {
+          ifaces: plugins.ifaces(appHost.ifaces(ifaceTable as unknown as IfaceTable)),
+          resources: ctx.resources,
+          parked: parkedModules(context),
+        },
+      ),
+    ));
+    // Record and run legacy 0.2.x named migrations (including contract steps on cold starts)
+    // once `DbModule` has applied all domain and plugin schemas.
+    const { deferred } = migrate(caps.db, { swapPath: isSwap });
+    if (deferred.length > 0) {
+      console.log(`[platform] left for the runtime's next restart: ${deferred.join(", ")}`);
+    }
     business = tree;
     terminals = tree.api<TerminalManager>("TerminalModule", "terminals");
   }

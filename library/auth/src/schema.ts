@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS users (
   avatar              TEXT,                        -- avatar as a data URL (image/png|jpeg|webp, <= 131072 characters); NULL = never set, surfaces draw the letter placeholder
   created_at          TEXT NOT NULL
 );`),
+  new AddColumn("ALTER TABLE users ADD COLUMN display_name TEXT;"),
+  new AddColumn("ALTER TABLE users ADD COLUMN avatar TEXT;"),
   new CreateTable(`
 CREATE TABLE IF NOT EXISTS auth_sessions (
   token_hash TEXT PRIMARY KEY,               -- sha256(token) hex; the cookie stores only the raw token

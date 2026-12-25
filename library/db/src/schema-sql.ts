@@ -109,14 +109,8 @@ export function applySchemas(db: DatabaseSync, schemas: readonly DbSchema[]): vo
           swapSafe: true,
           up: (conn) => {
             const result: unknown = step.up(conn);
-            if (
-              result !== null &&
-              (typeof result === "object" || typeof result === "function") &&
-              "then" in result &&
-              typeof (result as PromiseLike<unknown>).then === "function"
-            ) {
-              // Suppress unhandled rejection on real Promises without invoking a lazy thenable.
-              if (result instanceof Promise) result.catch(() => {});
+            if (result instanceof Promise) {
+              result.catch(() => {});
               throw new TypeError(`ExpandStep '${step.name}' must be synchronous`);
             }
           },

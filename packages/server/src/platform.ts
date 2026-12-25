@@ -1,5 +1,5 @@
 import { AgentApiSchema } from "@prismshadow/penguin-library-agent-api";
-import { DbModule, type DbModuleOptions } from "@prismshadow/penguin-library-db";
+import { DbModule } from "@prismshadow/penguin-library-db";
 import { MachineSchema } from "@prismshadow/penguin-library-machine";
 import {
   DataRootModule,
@@ -790,8 +790,6 @@ export function platformDef(
   },
   /** Nodes the previous App hands over, booted as they are in place of fresh ones (hmr/platform.ts: the Agent state). */
   inherited: ReadonlyMap<ModuleClass, object> = new Map(),
-  /** Options forwarded to `DbModule` (pre-applied schemas to skip and post-schema migration hook). */
-  dbOptions?: DbModuleOptions,
 ): ModuleDef {
   // The plugin library's reader lives in the library package's own copy of core, so the
   // three places its boot named on the server's copy (hmr/platform.ts) are named here on
@@ -809,7 +807,7 @@ export function platformDef(
   });
   const instances = new Map<ModuleClass, object>([
     [RuntimeConfig, new RuntimeConfig(caps)],
-    [DbModule, new DbModule(caps.db, dbOptions)],
+    [DbModule, new DbModule(caps.db)],
     [DataRootModule, new DataRootModule(caps.config.root)],
     [RuntimeChannels, new RuntimeChannels(caps)],
     [RuntimeProxy, new RuntimeProxy(caps)],
