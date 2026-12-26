@@ -700,7 +700,7 @@ function disposeApp(deps: TestDeps, configRoot: string): void {
   // resource registry, which is where every live pty is registered.
   deps.hmr.dispose();
   deps.channels.dispose();
-  deps.db.close();
+  if (deps.db.isOpen) deps.db.close();
 }
 
 /**

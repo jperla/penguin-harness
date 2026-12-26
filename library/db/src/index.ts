@@ -23,6 +23,7 @@ import {
   SqlStatement,
   applySchemas,
   isSchemaStatement,
+  queryDb,
   type DbSchema,
   type SchemaStatement,
 } from "./schema-sql.js";
@@ -83,9 +84,6 @@ export class DbModule {
       schemas.push(code);
     }
     if (schemas.length > 0) applySchemas(this.raw, schemas);
-    this.db = {
-      prepare: this.raw.prepare.bind(this.raw),
-      exec: this.raw.exec.bind(this.raw),
-    };
+    this.db = queryDb(this.raw);
   }
 }

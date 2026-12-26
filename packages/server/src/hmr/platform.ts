@@ -137,6 +137,7 @@ import type { PushSlip } from "./push-plugins.js";
 import type { Errors } from "@prismshadow/penguin-library-observability";
 import type { ServerEvent, UnsatisfiedPlugin } from "../api/types.js";
 import { migrate } from "@prismshadow/penguin-library-db/migrations";
+import { upgradeSessionsLastActiveAt } from "@prismshadow/penguin-library-session";
 import { migrateDataRoot } from "../layout/migrate-data-root.js";
 import type { Auth } from "@prismshadow/penguin-library-auth";
 import { MachinesRepo } from "@prismshadow/penguin-library-machine/machine";
@@ -668,6 +669,7 @@ async function createInner(
   let tree: ModuleTree;
   let business: ModuleTree | null = null;
   let terminals: TerminalManager;
+  let manager: SessionManager | null = null;
   if (caps === null) {
     // A declared bare kernel: terminals only, no business surface. The module tree is
     // reduced to what needs no runtime capability — the sandbox floor and the backends
@@ -682,11 +684,19 @@ async function createInner(
         parked: parkedModules(context),
       }),
     ));
+    ctx.effect(() => {
+      tree.dispose();
+      terminals.quiesce();
+    });
   } else {
     // THE MODULE TREE (see ../platform.ts): every business service, every route
     // group and the terminal manager are modules wired by their manifests — checked as
     // data before any create() runs, created in dependency order. Sandbox backends the
     // plugin host registered enter the same tree as one contributing module.
+    // Upgrade legacy pre-`last_active_at` sessions tables before `DbModule` runs domain and
+    // plugin schemas so a plugin `CreateIndex` on `sessions(last_active_at)` works on first open
+    // without touching `schema_migrations` or broadening `DbModule.schemas`.
+    upgradeSessionsLastActiveAt(caps.db);
     const isSwap = inherited !== undefined;
     ({ tree, unsatisfied } = await bootKept((kept) =>
       bootModules(
@@ -707,14 +717,23 @@ async function createInner(
         },
       ),
     ));
+    // Register tree teardown immediately after `bootModules` succeeds so a failure in
+    // `migrate()` or any subsequent boot step disposes timers/schedulers cleanly instead of
+    // leaking a live tree on cold-boot close or HMR rollback. Held machine sessions are
+    // DELIVERED, not suspended, and `manager?.detach()` leaves adopted runs untouched.
+    ctx.effect(() => {
+      manager?.detach();
+      tree.dispose();
+    });
+    business = tree;
+    terminals = tree.api<TerminalManager>("TerminalModule", "terminals");
+    manager = tree.api<SessionManager>("SessionRuntimeModule", "Sessions");
     // Record and run legacy 0.2.x named migrations (including contract steps on cold starts)
     // once `DbModule` has applied all domain and plugin schemas.
     const { deferred } = migrate(caps.db, { swapPath: isSwap });
     if (deferred.length > 0) {
       console.log(`[platform] left for the runtime's next restart: ${deferred.join(", ")}`);
     }
-    business = tree;
-    terminals = tree.api<TerminalManager>("TerminalModule", "terminals");
   }
   // Said in the three places someone looks: the log, the error record an admin sees in every
   // Project's Cost Center (a bare kernel has none), and — through the host — the plugin's own
@@ -742,7 +761,6 @@ async function createInner(
   // authenticate with. A bare kernel has none — terminals stay fail-closed.
   const auth = business?.api<Auth>("IdentityModule", "Auth") ?? null;
   const identity = identityFrom(auth);
-  const manager = business?.api<SessionManager>("SessionRuntimeModule", "Sessions") ?? null;
   // A pty on a machine, served through this server's own stream (machines/terminal-relay.ts).
   // A bare kernel reaches no machines and serves only its own ptys.
   const remote = business?.api<RemoteTerminals>("TerminalRelay", "TerminalRelay") ?? null;
@@ -785,15 +803,6 @@ async function createInner(
   // no asynchronous tail any more — the one it had was waiting for aborted runs to end, and
   // a swap aborts none — so api.drained(), which the KERNEL awaits between dispose and the
   // successor's boot (kernel/upgrade.ts), has nothing to report.
-  ctx.effect(() => {
-    // Held machine sessions are DELIVERED, not suspended: the machines module's own dispose
-    // effect closes only its transient sessions and leaves the held ones in the registry.
-    // Nothing is stopped here: whether the runs go on is the SUCCESSOR's call, made once it
-    // is built (see the commit below), so a boot that fails re-adopts a state nobody touched.
-    manager?.detach();
-    tree.dispose();
-    if (business === null) terminals.quiesce();
-  });
 
   // COMMIT: from here the App is built and nothing below throws, so the irreversible
   // half of the resource reconciliation runs — the groups this build cannot speak for

@@ -1,5 +1,4 @@
 /** Session index and schedule runtime state tables contributed to `DbModule.schemas`. */
-import type { DatabaseSync } from "node:sqlite";
 import { Bind, Component } from "@prismshadow/penguin-core/kernel";
 import {
   AddColumn,
@@ -7,6 +6,7 @@ import {
   CreateTable,
   ensureColumn,
   withSavepoint,
+  type Db,
   type DbSchema,
 } from "@prismshadow/penguin-library-db";
 
@@ -72,12 +72,21 @@ export class SessionSchema {
  * The backfill runs only in the open that actually adds the column, using the session's
  * most recent request timestamp in `usage_records` (when present) else `created_at`.
  */
-export function upgradeSessionsLastActiveAt(db: DatabaseSync): void {
+export function upgradeSessionsLastActiveAt(db: Db): void {
   withSavepoint(db, () => {
+    const hasSessions =
+      db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions' COLLATE NOCASE",
+        )
+        .get() !== undefined;
+    if (!hasSessions) return;
     if (ensureColumn(db, "sessions", "last_active_at", "TEXT")) {
       const hasUsage =
         db
-          .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'usage_records'")
+          .prepare(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'usage_records' COLLATE NOCASE",
+          )
           .get() !== undefined;
       db.exec(
         hasUsage

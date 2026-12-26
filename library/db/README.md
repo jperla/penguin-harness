@@ -18,7 +18,7 @@ Schema evolution uses a single `schema_migrations` ledger rather than `PRAGMA us
 
 ### Host-owned connection lifetime
 
-> {@link Db} publishes only `prepare` and `exec` bound to the single host-owned `DatabaseSync` instance; consumers cannot close or replace the connection.
+> {@link Db} (both as the published capability and as the handle passed to `ExpandStep` callbacks) exposes only `prepare` and `exec` bound to the single host-owned `DatabaseSync` instance; contributors and consumers cannot close or replace the connection.
 
 Allowing L1+ repositories to close the shared handle would invalidate sibling modules' prepared statements and sever persistence mid-process.
 

@@ -20,7 +20,7 @@ import { OBSERVABILITY_SCHEMA } from "@prismshadow/penguin-library-observability
 import { ORGANIZATION_SCHEMA } from "@prismshadow/penguin-library-organization";
 import { PROJECTS_SCHEMA } from "@prismshadow/penguin-library-project";
 import { SCOPE_SCHEMA } from "@prismshadow/penguin-library-scope";
-import { SESSION_SCHEMA, upgradeSessionsLastActiveAt } from "@prismshadow/penguin-library-session";
+import { SESSION_SCHEMA } from "@prismshadow/penguin-library-session";
 import { SETTINGS_SCHEMA } from "@prismshadow/penguin-library-setting";
 import { TRACE_SCHEMA } from "@prismshadow/penguin-library-trace";
 
@@ -42,7 +42,6 @@ export const ALL_PLATFORM_SCHEMAS: readonly DbSchema[] = [...LEGACY_PLATFORM_SCH
 
 export function openFullTestDatabase(dbPath: string): DatabaseSync {
   const db = openDatabase(dbPath, ALL_PLATFORM_SCHEMAS);
-  upgradeSessionsLastActiveAt(db);
   migrate(db);
   return db;
 }

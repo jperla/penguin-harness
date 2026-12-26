@@ -86,10 +86,12 @@ describe("applySchemas", () => {
   it("runs ExpandSteps once through schema_migrations, tolerates unknown entries, and rejects duplicates", () => {
     const db = openMem();
     let runs = 0;
+    let stepHasClose: boolean | undefined;
     const v1: DbSchema = [
       new CreateTable("CREATE TABLE IF NOT EXISTS counters (id TEXT PRIMARY KEY, n INTEGER);"),
       new ExpandStep("demo/2026-12-25-seed", (conn) => {
         runs++;
+        stepHasClose = "close" in conn;
         conn.prepare("INSERT INTO counters (id, n) VALUES (?, ?)").run("seed", 1);
       }),
     ];
@@ -97,6 +99,8 @@ describe("applySchemas", () => {
     applySchemas(db, [v1]);
     applySchemas(db, [v1]);
     expect(runs).toBe(1);
+    expect(stepHasClose).toBe(false);
+    expect(db.prepare("SELECT id, n FROM counters").all()).toEqual([{ id: "seed", n: 1 }]);
     expect(appliedMigrations(db)).toEqual(["demo/2026-12-25-seed"]);
 
     // Hot-swap rollback tolerates ledger entries written by a newer build.
@@ -133,6 +137,33 @@ describe("applySchemas", () => {
     expect(asyncRan).toBe(false);
     expect(sqliteNames(asyncDb, "table")).toEqual([]);
     expect(appliedMigrations(asyncDb)).toEqual([]);
+
+    // A failing ExpandStep rolls back its savepoint without recording a ledger row, and the
+    // same host connection remains usable for queries and a subsequent retry.
+    let retryAttempt = 0;
+    const retryable = () =>
+      new ExpandStep("demo/2026-12-26-retryable", (conn) => {
+        retryAttempt++;
+        conn.prepare("INSERT INTO counters (id, n) VALUES (?, ?)").run("retry", retryAttempt);
+        if (retryAttempt === 1) throw new Error("backfill failed");
+      });
+    expect(() => applySchemas(db, [[retryable()]])).toThrow(/backfill failed/);
+    expect(db.isOpen).toBe(true);
+    expect(db.prepare("SELECT id, n FROM counters ORDER BY id").all()).toEqual([
+      { id: "seed", n: 1 },
+    ]);
+    expect(appliedMigrations(db)).toEqual(["demo/2026-12-25-seed", "demo/2026-12-26-future"]);
+
+    applySchemas(db, [[retryable()]]);
+    expect(db.prepare("SELECT id, n FROM counters ORDER BY id").all()).toEqual([
+      { id: "retry", n: 2 },
+      { id: "seed", n: 1 },
+    ]);
+    expect(appliedMigrations(db)).toEqual([
+      "demo/2026-12-25-seed",
+      "demo/2026-12-26-future",
+      "demo/2026-12-26-retryable",
+    ]);
   });
 });
 

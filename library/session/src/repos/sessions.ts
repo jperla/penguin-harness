@@ -2,7 +2,6 @@
  * sessions table repo:
  * Session index, approval mode, and auto-generated title; Session-level routes use this to look up project ownership.
  */
-import type { DatabaseSync } from "node:sqlite";
 import type { ApprovalMode, SessionIndex } from "../session.js";
 import type { ThinkingLevelName } from "@prismshadow/penguin-core/interfaces";
 import type { SandboxSettings } from "@prismshadow/penguin-core/plugin";
@@ -128,7 +127,7 @@ export class SessionsRepo implements SessionIndex {
   @Use() private readonly db!: Db;
 
   setup() {
-    upgradeSessionsLastActiveAt(this.db as unknown as DatabaseSync);
+    upgradeSessionsLastActiveAt(this.db);
   }
 
   insert(row: SessionRow): void {

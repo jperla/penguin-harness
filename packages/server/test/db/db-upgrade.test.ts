@@ -31,16 +31,19 @@
  *   a defaultless NOT NULL column or a new unique index still breaks this build's writes.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { existsSync } from "node:fs";
 import { copyFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { applySchemas, type SqlStatement } from "@prismshadow/penguin-library-db";
+import { applySchemas, CreateIndex, type SqlStatement } from "@prismshadow/penguin-library-db";
 import { MessagingBindingsRepo } from "@prismshadow/penguin-library-messaging/repos/messaging-bindings";
+import { PluginHost } from "@prismshadow/penguin-library-plugin/host";
 import { SESSION_SCHEMA } from "@prismshadow/penguin-library-session";
 import { SessionsRepo } from "@prismshadow/penguin-library-session/repos/sessions";
 import type { SessionRow } from "@prismshadow/penguin-library-session/repos/sessions";
-import { wire } from "@prismshadow/penguin-core/kernel";
+import { parseManifest, wire } from "@prismshadow/penguin-core/kernel";
+import { createTestApp, restartTestApp } from "../helpers.js";
 import { ALL_PLATFORM_SCHEMAS, openFullTestDatabase } from "./db-migrations-fixtures.js";
 
 const openDatabase = openFullTestDatabase;
@@ -109,6 +112,16 @@ function seedPreLastActiveDb(dbPath: string, seed: (db: DatabaseSync) => void): 
   });
 }
 
+function bootPreLastActiveApp(seed: (db: DatabaseSync) => void, plugins?: PluginHost) {
+  return createTestApp({
+    durableDatabase: true,
+    ...(plugins !== undefined ? { plugins } : {}),
+    beforeSeed: async (root) => {
+      seedPreLastActiveDb(path.join(root, "web.db"), seed);
+    },
+  });
+}
+
 /** Reads the stored cell directly, bypassing mapRow's coalesce (which would mask a NULL). */
 function rawLastActive(db: DatabaseSync, sessionId: string): unknown {
   const r = db
@@ -145,6 +158,7 @@ describe("openDatabase column upgrade", () => {
     const db = openDatabase(dbPath);
     try {
       const repo = wire(SessionsRepo, { db: db });
+      repo.setup();
       // The legacy row reads back with the grandfathered defaults: client NULL (treated as
       // web — it stays in the default list) and has_trace false.
       const legacy = repo.findById("session-legacy");
@@ -154,8 +168,6 @@ describe("openDatabase column upgrade", () => {
       expect(
         db.prepare("SELECT fork_count FROM sessions WHERE session_id = ?").get("session-legacy"),
       ).toEqual({ fork_count: 0 });
-      // last_active_at is ALTERed in too; with no usage_records the backfill falls to created_at.
-      expect(legacy!.lastActiveAt).toBe("2026-01-01T00:00:00.000Z");
       expect(repo.listByAgent("p1", "a1").map((r) => r.sessionId)).toEqual(["session-legacy"]);
       // The upgraded table accepts writes to the new columns.
       repo.insert({
@@ -239,15 +251,27 @@ describe("openDatabase column upgrade", () => {
     }
   });
 
-  it("backfills last_active_at once: last request timestamp when the session has usage, else created_at", () => {
-    const dbPath = path.join(dir, "web.db");
-    seedPreLastActiveDb(dbPath, (old) => {
-      const insertSession = old.prepare(
-        `INSERT INTO sessions (session_id, project_id, agent_id, provider, model_id, workspace, created_at)
-         VALUES (?, 'p1', 'a1', 'custom', 'm1', '/w', ?)`,
-      );
-      insertSession.run("session-used", "2026-01-01T00:00:00.000Z");
-      insertSession.run("session-quiet", "2026-01-02T00:00:00.000Z");
+  it("backfills last_active_at once through real production boot and preserves old and fresh sessions across reopens", async () => {
+    let app = await bootPreLastActiveApp((old) => {
+      old
+        .prepare(
+          `INSERT INTO sessions (
+             session_id, project_id, agent_id, provider, model_id, workspace,
+             approval_mode, thinking_level, title, kept_at, client, has_trace,
+             fork_count, sandbox, created_at
+           ) VALUES (
+             'session-used', 'p1', 'a1', 'custom', 'm1', '/w/legacy',
+             'always-ask', 'high', 'Legacy analysis', '2026-01-15T00:00:00.000Z', 'cli', 1,
+             3, '{"mode":"read-only"}', '2026-01-01T00:00:00.000Z'
+           )`,
+        )
+        .run();
+      old
+        .prepare(
+          `INSERT INTO sessions (session_id, project_id, agent_id, provider, model_id, workspace, created_at)
+           VALUES ('session-quiet', 'p1', 'a1', 'custom', 'm1', '/w', '2026-01-02T00:00:00.000Z')`,
+        )
+        .run();
       const insertUsage = old.prepare(
         `INSERT INTO usage_records (ts, date, project_id, agent_id, session_id, provider, model_id, cache_read, cache_write, output, total)
          VALUES (?, ?, 'p1', 'a1', 'session-used', 'custom', 'm1', 0, 0, 1, 1)`,
@@ -255,44 +279,92 @@ describe("openDatabase column upgrade", () => {
       insertUsage.run("2026-02-01T10:00:00.000Z", "2026-02-01");
       insertUsage.run("2026-02-03T09:30:00.000Z", "2026-02-03");
     });
-
-    const db = openDatabase(dbPath);
     try {
-      const repo = wire(SessionsRepo, { db: db });
       // The most recent request timestamp is the closest persisted proxy for last Trace
       // activity. Read raw as well: mapRow would report created_at for a row the backfill
       // never touched, hiding a no-op migration behind a plausible-looking value.
-      expect(rawLastActive(db, "session-used")).toBe("2026-02-03T09:30:00.000Z");
-      expect(repo.findById("session-used")!.lastActiveAt).toBe("2026-02-03T09:30:00.000Z");
+      expect(rawLastActive(app.deps.db, "session-used")).toBe("2026-02-03T09:30:00.000Z");
+      expect(app.deps.sessionsRepo.findById("session-used")).toMatchObject({
+        workspace: "/w/legacy",
+        approvalMode: "always-ask",
+        thinkingLevel: "high",
+        title: "Legacy analysis",
+        keptAt: "2026-01-15T00:00:00.000Z",
+        client: "cli",
+        hasTrace: true,
+        sandbox: { mode: "read-only" },
+        createdAt: "2026-01-01T00:00:00.000Z",
+      });
+      expect(
+        app.deps.db
+          .prepare("SELECT fork_count FROM sessions WHERE session_id = ?")
+          .get("session-used"),
+      ).toEqual({ fork_count: 3 });
       // No usage rows: falls back to the row's own created_at.
-      expect(rawLastActive(db, "session-quiet")).toBe("2026-01-02T00:00:00.000Z");
+      expect(rawLastActive(app.deps.db, "session-quiet")).toBe("2026-01-02T00:00:00.000Z");
+      // First sidebar open (activity order) places the recently used session ahead of the newer-created quiet one.
+      const firstList = await app.deps.sessionService.listSessions("p1", "a1", {
+        order: "activity",
+      });
+      expect(firstList.sessions.map((row) => row.sessionId)).toEqual([
+        "session-used",
+        "session-quiet",
+      ]);
       // The reshaped usage index is in place and the superseded one is gone.
       const indexes = (
-        db
+        app.deps.db
           .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_usage%'")
           .all() as { name: string }[]
       ).map((r) => r.name);
       expect(indexes).toContain("idx_usage_session_ts");
       expect(indexes).not.toContain("idx_usage_session");
-      // A live value written after the upgrade must survive reopens.
-      repo.touchLastActive("session-quiet", "2026-03-01T00:00:00.000Z");
-    } finally {
-      db.close();
-    }
 
-    const reopened = openDatabase(dbPath);
-    try {
-      const repo = wire(SessionsRepo, { db: reopened });
-      expect(repo.findById("session-used")!.lastActiveAt).toBe("2026-02-03T09:30:00.000Z");
-      expect(repo.findById("session-quiet")!.lastActiveAt).toBe("2026-03-01T00:00:00.000Z");
+      // A fresh session created after upgrade and a live touch on an old session both survive reopen.
+      app.deps.sessionsRepo.insert({
+        sessionId: "session-fresh",
+        projectId: "p1",
+        agentId: "a1",
+        provider: "custom",
+        modelId: "m2",
+        workspace: "/w/fresh",
+        approvalMode: "allow-all",
+        title: "Fresh post-upgrade",
+        client: "web",
+        hasTrace: false,
+        createdAt: "2026-02-10T12:00:00.000Z",
+        lastActiveAt: "2026-02-10T12:00:00.000Z",
+      });
+      app.deps.sessionsRepo.touchLastActive("session-quiet", "2026-03-01T00:00:00.000Z");
+
+      app = await restartTestApp(app);
+      expect(app.deps.sessionsRepo.findById("session-used")).toMatchObject({
+        title: "Legacy analysis",
+        lastActiveAt: "2026-02-03T09:30:00.000Z",
+      });
+      expect(app.deps.sessionsRepo.findById("session-fresh")).toMatchObject({
+        title: "Fresh post-upgrade",
+        modelId: "m2",
+        workspace: "/w/fresh",
+        lastActiveAt: "2026-02-10T12:00:00.000Z",
+      });
+      expect(app.deps.sessionsRepo.findById("session-quiet")!.lastActiveAt).toBe(
+        "2026-03-01T00:00:00.000Z",
+      );
+      const secondList = await app.deps.sessionService.listSessions("p1", "a1", {
+        order: "activity",
+      });
+      expect(secondList.sessions.map((row) => row.sessionId)).toEqual([
+        "session-quiet",
+        "session-fresh",
+        "session-used",
+      ]);
     } finally {
-      reopened.close();
+      await app.cleanup();
     }
   });
 
-  it("the backfill is gated on the ALTER: a later open neither re-runs it nor rewrites a row", () => {
-    const dbPath = path.join(dir, "web.db");
-    seedPreLastActiveDb(dbPath, (old) => {
+  it("the backfill is gated on the ALTER across real production boots: a second open neither re-runs it nor rewrites a row", async () => {
+    let app = await bootPreLastActiveApp((old) => {
       old
         .prepare(
           `INSERT INTO sessions (session_id, project_id, agent_id, provider, model_id, workspace, created_at)
@@ -300,23 +372,204 @@ describe("openDatabase column upgrade", () => {
         )
         .run();
     });
-    const first = openDatabase(dbPath);
-    // Blank the cell by hand: only a re-running backfill would fill it in again, so this
-    // pins that the migration is scoped to the open that actually adds the column (a
-    // `sessions` full scan on every open forever is the cost of getting this wrong).
-    first.exec("UPDATE sessions SET last_active_at = NULL");
-    first.close();
-
-    const db = openDatabase(dbPath);
     try {
-      expect(rawLastActive(db, "session-1")).toBeNull();
+      // Blank the cell by hand: only a re-running backfill would fill it in again, so this
+      // pins that the migration is scoped to the open that actually adds the column (a
+      // `sessions` full scan on every open forever is the cost of getting this wrong).
+      app.deps.db.exec("UPDATE sessions SET last_active_at = NULL");
+
+      app = await restartTestApp(app);
+      expect(rawLastActive(app.deps.db, "session-1")).toBeNull();
       // ...and mapRow's coalesce is what keeps that invisible to callers: the safety net,
       // not the mechanism (nothing else can repair a NULL once the gate has closed).
-      expect(wire(SessionsRepo, { db: db }).findById("session-1")!.lastActiveAt).toBe(
+      expect(app.deps.sessionsRepo.findById("session-1")!.lastActiveAt).toBe(
         "2026-01-01T00:00:00.000Z",
       );
     } finally {
-      db.close();
+      await app.cleanup();
+    }
+  });
+
+  it("surfaces a failed reopen of an old web.db without teardown masking the error or leaking the root", async () => {
+    let app = await bootPreLastActiveApp((old) => {
+      old
+        .prepare(
+          `INSERT INTO sessions (session_id, project_id, agent_id, provider, model_id, workspace, created_at)
+           VALUES ('session-1', 'p1', 'a1', 'custom', 'm1', '/w', '2026-01-01T00:00:00.000Z')`,
+        )
+        .run();
+    });
+    const rootDir = app.root;
+    const brokenPlugins = new PluginHost();
+    brokenPlugins.use({
+      specifier: "@test/broken-reopen-schema",
+      modules: [
+        {
+          manifest: parseManifest({
+            name: "BrokenReopenSchema",
+            requires: {},
+            provides: {},
+            contributes: { "DbModule.schemas": [{ id: "broken.reopen" }] },
+            children: [],
+          }),
+          create: () => ({ api: {}, bind: { "broken.reopen": "NOT_A_DB_SCHEMA" } }),
+        },
+      ],
+      replaces: [],
+    });
+
+    await expect(
+      (async () => {
+        try {
+          app = await restartTestApp(app, { plugins: brokenPlugins });
+        } finally {
+          await app.cleanup();
+        }
+      })(),
+    ).rejects.toThrow(/Expected DbSchema/);
+    expect(existsSync(rootDir)).toBe(false);
+  });
+
+  const activityIndexPlugin = () => {
+    const host = new PluginHost();
+    host.use({
+      specifier: "@test/session-activity-index",
+      modules: [
+        {
+          manifest: parseManifest({
+            name: "SessionActivityIndex",
+            requires: {},
+            provides: {},
+            contributes: { "DbModule.schemas": [{ id: "session.activity.index" }] },
+            children: [],
+          }),
+          create: () => ({
+            api: {},
+            bind: {
+              "session.activity.index": [
+                new CreateIndex(
+                  "CREATE INDEX IF NOT EXISTS idx_session_last_active_at_proof ON sessions(last_active_at);",
+                ),
+              ],
+            },
+          }),
+        },
+      ],
+      replaces: [],
+    });
+    return host;
+  };
+
+  const seedTwoLegacySessions = (old: DatabaseSync) => {
+    const insertSession = old.prepare(
+      `INSERT INTO sessions (session_id, project_id, agent_id, provider, model_id, workspace, title, created_at)
+       VALUES (?, 'p1', 'a1', 'custom', 'm1', '/w', ?, ?)`,
+    );
+    insertSession.run("used", "existing", "2026-01-01T00:00:00.000Z");
+    insertSession.run("quiet", "silent", "2026-01-02T00:00:00.000Z");
+    const insertUsage = old.prepare(
+      `INSERT INTO usage_records (ts, date, project_id, agent_id, session_id, provider, model_id, cache_read, cache_write, output, total)
+       VALUES (?, ?, 'p1', 'a1', 'used', 'custom', 'm1', 0, 0, 1, 1)`,
+    );
+    insertUsage.run("2026-02-01T00:00:00.000Z", "2026-02-01");
+    insertUsage.run("2026-02-03T09:30:00.000Z", "2026-02-03");
+  };
+
+  it("supports a plugin CreateIndex on sessions(last_active_at) on first open, reopen, and fresh DB", async () => {
+    const fresh = await createTestApp({ plugins: activityIndexPlugin() });
+    try {
+      expect(
+        fresh.deps.db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_session_last_active_at_proof'",
+          )
+          .get(),
+      ).toEqual({ name: "idx_session_last_active_at_proof" });
+    } finally {
+      await fresh.cleanup();
+    }
+
+    let app = await bootPreLastActiveApp(seedTwoLegacySessions, activityIndexPlugin());
+    try {
+      const verifyOrderAndIndex = async () => {
+        expect(
+          app.deps.db
+            .prepare(
+              "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_session_last_active_at_proof'",
+            )
+            .get(),
+        ).toEqual({ name: "idx_session_last_active_at_proof" });
+        const list = await app.deps.sessionService.listSessions("p1", "a1", { order: "activity" });
+        expect(list.sessions.map((row) => row.sessionId)).toEqual(["used", "quiet"]);
+        expect(
+          app.deps.db
+            .prepare("SELECT session_id, title, last_active_at FROM sessions ORDER BY rowid")
+            .all(),
+        ).toEqual([
+          { session_id: "used", title: "existing", last_active_at: "2026-02-03T09:30:00.000Z" },
+          { session_id: "quiet", title: "silent", last_active_at: "2026-01-02T00:00:00.000Z" },
+        ]);
+      };
+      await verifyOrderAndIndex();
+      app = await restartTestApp(app, { plugins: activityIndexPlugin() });
+      await verifyOrderAndIndex();
+    } finally {
+      await app.cleanup();
+    }
+  });
+
+  it("rolls back sessions(last_active_at) backfill on write failure and retries with a plugin index", async () => {
+    const retryDbPath = path.join(dir, "retry-web.db");
+    seedPreLastActiveDb(retryDbPath, (old) => {
+      seedTwoLegacySessions(old);
+      old.exec(
+        "CREATE TRIGGER block_second_write AFTER UPDATE ON sessions WHEN NEW.session_id = 'quiet' BEGIN SELECT RAISE(FAIL, 'blocked-backfill-write'); END",
+      );
+    });
+    let unexpectedBoot: Awaited<ReturnType<typeof createTestApp>> | undefined;
+    try {
+      await expect(
+        createTestApp({ config: { dbPath: retryDbPath }, plugins: activityIndexPlugin() }).then(
+          (booted) => {
+            unexpectedBoot = booted;
+            return booted;
+          },
+        ),
+      ).rejects.toThrow(/blocked-backfill-write/);
+    } finally {
+      await unexpectedBoot?.cleanup();
+    }
+
+    const inspect = new sqlite.DatabaseSync(retryDbPath);
+    try {
+      const cols = (inspect.prepare("PRAGMA table_info(sessions)").all() as { name: string }[]).map(
+        (c) => c.name,
+      );
+      expect(cols).not.toContain("last_active_at");
+      expect(inspect.prepare("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+      inspect.exec("DROP TRIGGER block_second_write");
+    } finally {
+      inspect.close();
+    }
+
+    const retried = await createTestApp({
+      config: { dbPath: retryDbPath },
+      plugins: activityIndexPlugin(),
+    });
+    try {
+      expect(
+        retried.deps.db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_session_last_active_at_proof'",
+          )
+          .get(),
+      ).toEqual({ name: "idx_session_last_active_at_proof" });
+      const list = await retried.deps.sessionService.listSessions("p1", "a1", {
+        order: "activity",
+      });
+      expect(list.sessions.map((row) => row.sessionId)).toEqual(["used", "quiet"]);
+    } finally {
+      await retried.cleanup();
     }
   });
 });

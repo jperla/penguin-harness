@@ -7,9 +7,18 @@
  * hatch (e.g. views or triggers) executed after tables, columns, and indexes exist.
  */
 import type { DatabaseSync } from "node:sqlite";
+import type { Db } from "./index.js";
 import type { Migration } from "./migrations/migration.js";
 import { migrate } from "./migrations/runner.js";
 import { withSavepoint } from "./savepoint.js";
+
+/** Narrow query-only facade over a host-owned `DatabaseSync` (never exposes `close()`). */
+export function queryDb(raw: DatabaseSync): Db {
+  return {
+    prepare: raw.prepare.bind(raw),
+    exec: raw.exec.bind(raw),
+  };
+}
 
 /** Concrete base class for SQL DDL markers; instantiable directly as untyped SQL. */
 export class SqlStatement {
@@ -49,7 +58,7 @@ export class ExpandStep {
   readonly kind = "expand-step" as const;
   constructor(
     readonly name: string,
-    readonly up: (db: DatabaseSync) => void,
+    readonly up: (db: Db) => void,
   ) {}
 }
 
@@ -108,7 +117,7 @@ export function applySchemas(db: DatabaseSync, schemas: readonly DbSchema[]): vo
           name: step.name,
           swapSafe: true,
           up: (conn) => {
-            const result: unknown = step.up(conn);
+            const result: unknown = step.up(queryDb(conn));
             if (result instanceof Promise) {
               result.catch(() => {});
               throw new TypeError(`ExpandStep '${step.name}' must be synchronous`);
