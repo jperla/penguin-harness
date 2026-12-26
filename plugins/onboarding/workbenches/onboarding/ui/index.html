@@ -565,6 +565,7 @@
         setTimeout(refresh, misses < 5 ? 400 : 1500);
       }
       $("retry").onclick = async () => {
+        const prevMsg = $("msg").textContent;
         $("retry").hidden = true;
         $("msg").textContent = "Retrying download…";
         try {
@@ -574,8 +575,12 @@
             headers: { "content-type": "application/json" },
             body: "{}",
           });
-          if (!res.ok) $("retry").hidden = false;
+          if (!res.ok) {
+            $("msg").textContent = prevMsg;
+            $("retry").hidden = false;
+          }
         } catch {
+          $("msg").textContent = prevMsg;
           $("retry").hidden = false;
         }
       };

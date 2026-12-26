@@ -144,7 +144,12 @@ function mountOnboardingWorkbenchPlugin(
           getState: () => controller.getStatus(),
           async setState(next) {
             if ((next as { action?: unknown } | null)?.action === "retry") {
-              await controller.requestRetry();
+              const accepted = await controller.requestRetry();
+              if (!accepted) {
+                throw Object.assign(new Error("Retry is not available"), {
+                  code: "retry_unavailable",
+                });
+              }
             }
           },
         }),
@@ -273,7 +278,7 @@ export async function startManifestInstall(
       {
         getStatus: () => ({ ...status }),
         requestRetry: () => {
-          if (status.phase !== "error" || retryWake === null) return false;
+          if (closed || status.phase !== "error" || retryWake === null) return false;
           const wake = retryWake;
           retryWake = null;
           status = { ...status, phase: "installing", error: undefined };

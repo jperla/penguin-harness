@@ -15,6 +15,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import { startManifestInstall } from "../src/install/run.js";
 import { packageTarballUrl } from "../src/install/fetch.js";
@@ -278,5 +279,217 @@ describe("clean M3 manifest install on real minimal-core Harness", { timeout: 12
       await chmodTree(roOnboardingDir, 0o755, 0o644).catch(() => {});
       await fsp.rm(work, { recursive: true, force: true }).catch(() => {});
     }
+  });
+
+  it("rejects an in-flight POST /retry with 409 once close() clears the waiter", async () => {
+    const work = await fsp.mkdtemp(path.join(os.tmpdir(), "penguin-m3-retry-close-"));
+    const tarballsDir = path.join(work, "tarballs");
+    const stagedLibsRoot = path.join(work, "staged-libs");
+    await fsp.mkdir(tarballsDir, { recursive: true });
+
+    const prefetchNames = new Set([
+      "@prismshadow/penguin-library-db",
+      "@prismshadow/penguin-library-scope",
+      "@prismshadow/penguin-library-workbench",
+    ]);
+    const prefetchLibs = libraryPluginPackages(REPO_ROOT).filter((l) => prefetchNames.has(l.name));
+    await stageAppPlugins(stagedLibsRoot, prefetchLibs);
+
+    const tarballMap = new Map<string, Buffer>();
+    const dummyHash = `sha512-${createHash("sha512").update("placeholder").digest("base64")}`;
+    const packages: ReleasePackage[] = [
+      {
+        role: "runtime",
+        name: "@prismshadow/penguin-runtime-node-linux-x64",
+        version: "0.2.23",
+        integrity: dummyHash,
+      },
+      {
+        role: "host",
+        name: "@prismshadow/penguin-host-linux-x64",
+        version: "0.2.23",
+        integrity: dummyHash,
+      },
+    ];
+    for (const lib of prefetchLibs) {
+      const srcDir = path.join(stagedLibsRoot, ...lib.name.split("/"));
+      const pkgMeta = JSON.parse(fs.readFileSync(path.join(srcDir, "package.json"), "utf8")) as {
+        version: string;
+      };
+      const outFile = path.join(tarballsDir, `${lib.name.replace(/[^a-z0-9._-]/gi, "_")}.tgz`);
+      const { bytes, integrity } = packDirToTgz(srcDir, outFile);
+      const pkg: ReleasePackage = {
+        role: "library",
+        name: lib.name,
+        version: pkgMeta.version,
+        integrity,
+      };
+      packages.push(pkg);
+      tarballMap.set(new URL(packageTarballUrl("http://127.0.0.1", pkg)).pathname, bytes);
+    }
+    packages.push({
+      role: "web",
+      name: "@prismshadow/penguin-web",
+      version: "0.2.23",
+      integrity: dummyHash,
+    });
+
+    let webFetches = 0;
+    const registryServer = http.createServer((req, res) => {
+      const reqPath = req.url ?? "/";
+      if (reqPath.includes("penguin-web")) {
+        webFetches += 1;
+        res.writeHead(503, { "content-type": "text/plain" });
+        res.end("Upstream 503");
+        return;
+      }
+      const bytes = tarballMap.get(reqPath);
+      if (!bytes) {
+        res.writeHead(404);
+        res.end("not found");
+        return;
+      }
+      res.writeHead(200, {
+        "content-type": "application/gzip",
+        "content-length": String(bytes.length),
+      });
+      res.end(bytes);
+    });
+    await new Promise<void>((resolve) => registryServer.listen(0, "127.0.0.1", resolve));
+    const registryUrl = `http://127.0.0.1:${(registryServer.address() as AddressInfo).port}`;
+
+    const manifest: ReleaseManifest = {
+      schemaVersion: 1,
+      version: "0.2.23",
+      target: "linux-x64",
+      main: "@prismshadow/penguin-host-linux-x64",
+      packages,
+    };
+
+    let live: Awaited<ReturnType<typeof startManifestInstall>> | undefined;
+    try {
+      live = await startManifestInstall({
+        manifest,
+        registry: registryUrl,
+        homeDir: path.join(work, "home"),
+        installDir: path.join(work, "install"),
+        onboardingWorkbenchDir: path.join(
+          REPO_ROOT,
+          "plugins",
+          "onboarding",
+          "workbenches",
+          "onboarding",
+        ),
+      });
+      const claimRes = await fetch(live.claimUrl, { redirect: "manual" });
+      expect(claimRes.status).toBe(302);
+      const cookie = cookieFrom(claimRes);
+
+      const deadline = Date.now() + 15_000;
+      let sawError = false;
+      while (Date.now() < deadline) {
+        const sRes = await fetch(`${live.baseUrl}/api/workbenches/onboarding/api/status`, {
+          headers: { cookie },
+        });
+        if (sRes.ok) {
+          const body = (await sRes.json()) as { phase: string };
+          if (body.phase === "error") {
+            sawError = true;
+            break;
+          }
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(sawError).toBe(true);
+      expect(webFetches).toBe(1);
+
+      // Start POST /retry and hold its second body byte so the request is in flight inside the
+      // handler when close() clears retryWake while keeping status.phase === "error".
+      const retryResponse = new Promise<{ status: number; body: unknown }>((resolve, reject) => {
+        const req = http.request(
+          `${live!.baseUrl}/api/workbenches/onboarding/api/retry`,
+          {
+            method: "POST",
+            headers: {
+              cookie,
+              origin: live!.baseUrl,
+              "content-type": "application/json",
+              "content-length": "2",
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c: Buffer) => chunks.push(c));
+            res.on("end", () => {
+              resolve({
+                status: res.statusCode ?? 0,
+                body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+              });
+            });
+          },
+        );
+        req.on("error", reject);
+        req.write("{", () => {
+          void (async () => {
+            try {
+              await new Promise((r) => setTimeout(r, 50));
+              const closing = live!.close();
+              await live!.completed;
+              req.end("}");
+              await closing;
+            } catch (err) {
+              reject(err);
+            }
+          })();
+        });
+      });
+
+      const res = await retryResponse;
+      expect(res.status).toBe(409);
+      expect(res.body).toEqual({ error: "retry_unavailable" });
+      expect(webFetches).toBe(1);
+    } finally {
+      await live?.close();
+      await new Promise<void>((resolve) => registryServer.close(() => resolve()));
+      await fsp.rm(work, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it("propagates unrelated host.setState faults instead of returning 409", async () => {
+    const distEntry = path.join(
+      REPO_ROOT,
+      "plugins",
+      "onboarding",
+      "workbenches",
+      "onboarding",
+      "dist",
+      "index.js",
+    );
+    const mod = (await import(pathToFileURL(distEntry).href)) as {
+      default: {
+        modules: {
+          Workbench: {
+            create(ctx: {
+              use: { host: { getState(): unknown; setState(next: unknown): Promise<void> } };
+            }): {
+              api: { main: { handle(req: unknown): Promise<{ status: number; body: unknown }> } };
+            };
+          };
+        };
+      };
+    };
+    const { api } = mod.default.modules.Workbench.create({
+      use: {
+        host: {
+          getState: () => ({ phase: "error" }),
+          setState: async () => {
+            throw new Error("unexpected host fault");
+          },
+        },
+      },
+    });
+    await expect(
+      api.main.handle({ method: "POST", path: "/retry", query: {}, headers: {}, body: {} }),
+    ).rejects.toThrow("unexpected host fault");
   });
 });
